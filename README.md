@@ -19,7 +19,8 @@ This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked 
 VectorAI uses an API key from OpenAI voice models, which makes sure you get the most realistic air traffic control possible.
 You generate an API key on https://platform.openai.com/home and buy credits for it.
 These credits are limited, because these models are really powerful and can't be free to use. 
-Some people might say this shouldn't be paid (and I agree), but that is the only way you can have the most realistic experience possible.
+Some people might say this shouldn't be a paid service (and I agree), but that is the only way you can have the most realistic experience possible.
+
 
 One cycle (arrival or departure) with full ATC coverage is between €0,50,- and €1,60.
 
