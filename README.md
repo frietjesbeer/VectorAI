@@ -1,6 +1,6 @@
 # VectorAI
 
-This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked together with Claude and SayintentionsAI on this projecct and this is the second release.
+This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked together with Claude and SayintentionsAI on this projecct and this is the early release.
 
 # What are the requirements for using this addon?
 
