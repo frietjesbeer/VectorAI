@@ -11,7 +11,7 @@ This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked 
 - An OpenAI account, you can create one at https://platform.openai.com/home
 - API credits, these can be bought on the same website
 - An API key, you paste it into the UI of VectorAI and it fires up
-- A [ChartFox](https://chartfox.org) account is not neccesary, but highly recommended, since VectorAI mostly uses their charts
+- A [ChartFox](https://chartfox.org) account (free) is not neccesary, but highly recommended, since VectorAI mostly uses their charts
 
 
 # How does it work?
