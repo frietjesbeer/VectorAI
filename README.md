@@ -2,7 +2,7 @@
 
 This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked together with Claude and SayintentionsAI on this projecct and this is the early release.
 
-## EGLL (London Heathrow) is currently in Beta, it has been added in the UI and you can test it out.
+### EGLL (London Heathrow) is currently in Beta, it has been added in the UI and you can test it out. Heathrow has almost been completed, everything works, you just might experience a few small problems.
 
 # What are the requirements for using this addon?
 
