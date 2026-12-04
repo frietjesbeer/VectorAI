@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VectorAI
 // @namespace    https://github.com/frietjesbeer
-// @version      1.7.9
+// @version      1.7.10
 // @description  AI air traffic control for GeoFS: a reasoning AI controller with full situational awareness, backed by computed routes, vectors, SIDs, frequencies and a safety checker.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -24,7 +24,7 @@
   // Real page window (GeoFS lives here). With @grant, `window` is Tampermonkey's sandbox.
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-  const VERSION = '1.7.9';
+  const VERSION = '1.7.10';
   const LS_KEY = 'aiAtc.settings.v1';
   const TICK_MS = 500;
   const LOG_MAX = 300;
@@ -2617,7 +2617,7 @@
       if (u === 'TWR') {
         const dLand = distToThrNm(t, settings.arrRwy);
         if ((!ctl.ga || ctl.ga.done) && landClrNm() && !t.onGround && dLand > landClrNm() + 1) A.push(`Landing clearance comes inside ~${landClrNm()} NM with the aircraft established (now ${dLand.toFixed(0)} NM): on first contact "${PK.short} Tower, continue approach runway ${sayRwy(settings.arrRwy)}, number one" — no landing clearance yet.`);
-        else if (!ctl.ga || ctl.ga.done) A.push(`Landing (wind is always given): "${windP}runway ${sayRwy(settings.arrRwy)}, cleared to land" (landing_cleared).`);
+        else if (!ctl.ga || ctl.ga.done) A.push(`Landing clearance is due now (${dLand.toFixed(0)} NM out)${!ctl.checkedIn ? ' — give it in the reply to this check-in, no separate "continue approach" first' : ''} (wind is always given): "${windP}runway ${sayRwy(settings.arrRwy)}, cleared to land" (landing_cleared).`);
         const gv = gaVariant(settings.arrRwy), fr = rwyFrame(t);
         if (ctl.ga && !ctl.ga.turned && !ctl.ga.done) A.push(gaAdvice(t) + ` Once turned: "contact ${UNITS.APP.name} ${sayFreq(UNITS.APP.freq)}" (handoff_to APP).`);
         else if (gv) {
@@ -2809,6 +2809,25 @@
     const s = d.set || {};
     if (d.action === 'transmit' && !(d.text || '').trim()) errs.push('action is transmit but text is empty');
     if (s.handoff_to && s.handoff_to !== 'none' && !UNITS[s.handoff_to]) errs.push('unknown handoff unit');
+    // never "contact X" on the very channel the pilot is calling on
+    if (d.action === 'transmit' && trigger && trigger.type === 'pilot' && s.handoff_to && s.handoff_to !== 'none' && UNITS[s.handoff_to]) {
+      const onF = normFreq(trigger.freq) || com.active;
+      const toF = s.handoff_to === 'GND' ? groundFreqNow() : UNITS[s.handoff_to].freq;
+      if (onF && toF && sameChannel(onF, toF)) errs.push(`the pilot is already on ${uname(s.handoff_to)} ${toF} — no transfer: answer him there as ${uname(s.handoff_to)}${s.handoff_to === 'GND' ? ' (taxi instructions)' : ''}`);
+    }
+    // a STAR that does not exist ("Ockham one Hotel arrival" — BAW206 EGLL: the OCK stack has OTMET/ROXOG/HAZEL/SIRIC 1H, v1.7.10)
+    if (d.action === 'transmit' && ALL_STARS && ALL_STARS.length) {
+      const W = 'zero|one|two|three|four|five|six|seven|eight|nine|niner';
+      const m = new RegExp(`\\b([A-Za-z]+) (${W}) ([A-Za-z]+) arrival\\b`, 'i').exec(d.text || '');
+      if (m) {
+        const said = m[0].replace(/\s+arrival$/i, '').toLowerCase().replace('niner', 'nine');
+        const ok = ALL_STARS.some((x) => (sayProc(x) || '').toLowerCase() === said);
+        if (!ok) {
+          const want = (s.star && ALL_STARS.includes(s.star) && s.star) || ctl.star || (typeof pickStar === 'function' && t ? pickStar(t) : null);
+          errs.push(`"${m[0]}" is not a published STAR here${want ? ` — use "${sayProc(want)} arrival" (star ${want})` : ''}`);
+        }
+      }
+    }
     // Judge against the state this decision creates (status / emergency set in the same call count)
     const status = s.flight_status && s.flight_status !== 'unchanged' ? s.flight_status : ctl.status;
     const arrival = status === 'inbound' || status === 'returning';
@@ -2954,6 +2973,8 @@
   function finalizeText(text, s, trigger) {
     const cs = spokenCallsign();
     let out = speakable(text).replace(/\bturn heading\b/gi, 'fly heading');
+    // a readback that left items out is not wrong: "read back …", never "negative, read back …" (BAW206 EGLL, v1.7.10)
+    out = out.replace(/,\s*negative,\s*(please\s+)?read back\b/i, ', read back');
     // the turn direction follows from the heading the aircraft flies now ("turn right heading 260" on 263 was wrong);
     // a few degrees is "fly heading"
     {
@@ -3005,7 +3026,8 @@
       ctl.hoText = /[.!?]$/.test(out) ? out : out + '.';
     }
     // "vectors ILS approach runway X" is said once (PK.vectorsOnce): later vectors are just the heading
-    if (PK.vectorsOnce && ctl.vectorsSaid && /,\s*vectors (for )?(the )?(ILS|I L S|RNP|visual)[^,.]*/i.test(out)) out = out.replace(/,\s*vectors (for )?(the )?(ILS|I L S|RNP|visual)[^,.]*/ig, '');
+    // also "expect vectors ILS …" (BAW206 EGLL: London Control said it, then Heathrow Director again, v1.7.10)
+    if (PK.vectorsOnce && ctl.vectorsSaid && /,\s*(expect )?vectors (for )?(the )?(ILS|I L S|RNP|visual)[^,.]*/i.test(out)) out = out.replace(/,\s*(expect )?vectors (for )?(the )?(ILS|I L S|RNP|visual)[^,.]*/ig, '');
     // "Amsterdam Radar,. Confirm …" (station name inserted before a full stop) → "Amsterdam Radar, confirm …"
     out = out.replace(/,\s*\.\s*([A-Za-z])/g, (m, c) => ', ' + c.toLowerCase()).replace(/,\s*\.\s*$/, '.');
     if (!/[.!?]$/.test(out)) out += '.';
@@ -3416,7 +3438,7 @@
           const hc = highCheck(t, v);
           if (hc && hc.lose > 1200 && ctl.vecHdg !== null && !hc.making) {
             const rid = v.route ? v.route.id : 'geo';
-            if (hc.toJoin < hc.needN && !ctl.expedited && now - (ctl.altAt || 0) > 20000 && fireOnce('expd:' + rid, `TOO HIGH for the track miles left: ${fmtAlt(t.altFt)}, about ${Math.round(hc.toJoin)} track miles to where the localizer is joined at ${hc.jAlt} ft (a normal descent needs ~${Math.round(hc.needN)}) — "descend ${sayAlt(hc.jAlt)}, expedite descent" (cleared_altitude_ft ${hc.jAlt}); the heading stays.`)) { ctl.expedited = true; return; }
+            if (hc.toJoin < hc.needN && !ctl.expedited && now - (ctl.altAt || 0) > 20000 && fireOnce('expd:' + rid, `TOO HIGH for the track miles left: ${fmtAlt(t.altFt)}, about ${Math.round(hc.toJoin)} track miles to where the localizer is joined at ${hc.jAlt} ft (a normal descent needs ~${Math.round(hc.needN)}) — ${ctl.clearedAlt === hc.jAlt ? `already cleared to ${sayAlt(hc.jAlt)}: only "expedite descent" (do not repeat the level — BAW206 heard "descend altitude four thousand feet" twice, v1.7.10)` : `"descend ${sayAlt(hc.jAlt)}, expedite descent" (cleared_altitude_ft ${hc.jAlt})`}; the heading stays.`)) { ctl.expedited = true; return; }
             if (hc.toJoin < hc.needE + 1 && hc.canExt && hc.room >= 1 && now - (ctl.xtmAt || 0) > 40000) {
               const add = Math.min(hc.room, Math.ceil(hc.needE + 1.5 - hc.toJoin));
               v.route.capWant += add; ctl.xtm = (ctl.xtm || 0) + add; ctl.xtmAt = now;
@@ -3580,6 +3602,9 @@
       ctl.prevUnit = ctl.unit;
       ctl.unit = tuned;
       ctl.checkedIn = false;
+      // switched by himself to the right channel (Ground after vacating): that channel is the unit's channel now
+      // (BAW206 EGLL: on 121.905 already, told "contact Heathrow Ground 121.905", v1.7.10)
+      if (tuned === 'GND' && sameChannel(pfreq, groundFreqNow())) UNITS.GND.freq = groundFreqNow();
       if (tuned === 'DEP' && state.hasFlown) ctl.depSwitched = true;
     }
     requestDecision({ type: 'pilot', transcript, unit: tuned, freq: pfreq, sttMs: voice.sttMs || null, note });
@@ -6530,7 +6555,7 @@ ARRIVALS
 London Control: the STAR to the holding stack — BNN (Bovingdon, north-west: NUGRA 2H, HON 2H, FITBO 2H), LAM (Lambourne, north-east: BARMI 1H, LOGAN 2H), OCK (Ockham, south-west: OTMET 1H, ROXOG 1H, HAZEL 1H, SIRIC 1H), BIG (Biggin, south-east: ALESO 1H, TANET 1Z): "<STAR> arrival, descend flight level eight zero, expect vectors ILS runway X". Near the stack: "contact Heathrow Director <119.730 for BNN/LAM, 134.980 for OCK/BIG>". MORNING PEAK (06:00-10:00 local): many arrivals hold at their stack first — London Control: "hold at Lambourne, flight level eight zero, expect onward clearance at zero seven four two" (published holds: BNN inbound 115 right-hand, LAM inbound 262 left-hand, OCK inbound 327 right-hand, BIG inbound 301 right-hand; 1-minute legs, max 220 kt, lowest FL70). The transfer to Heathrow Director comes when the delay is over (you will be told); Director then takes it off the stack with a heading ("leave Lambourne heading two five zero, descend ...").
 Heathrow Director (intermediate, INT N/S): "identified", leave the stack on a vector (no holding unless told), descent with a RANGE FROM TOUCHDOWN — continuous descent ("two eight track miles from touchdown, descend altitude five thousand feet"), "speed two two zero knots" from the stack to base. The transfer to the final director: "contact Heathrow Director, callsign only, one two zero decimal four zero zero", aircraft descending to 4000 ft.
 Final director (FIN, also "Heathrow Director"): base / closing heading at 180 kt — "turn left heading two eight zero, descend altitude three thousand feet, cleared ILS approach runway 27L, speed one eight zero knots" (closing angle 20-40 degrees, never parallel; "vectors ILS" said once). WESTERLY: no descent below 4000 ft until within 13 NM from touchdown (London City departures). Then "speed one six zero knots until four DME, contact Heathrow Tower <118.705 north / 118.505 south>". Few, decisive vectors; one heading per leg; no "tweak" headings.
-Tower: first contact → "continue approach, number one" (or "number two, traffic a heavy 4 miles ahead"); landing clearance late, close in: "runway 27L, surface wind ..., cleared to land" (UK: "runway X, cleared to land" with the wind). After landing: "vacate when able, contact Heathrow Ground <GMC of the vacating area>" (the script gives it). Ground gives the stand and the route: "taxi to stand 512 via …".
+Tower: first contact far out → "continue approach, number one" (or "number two, traffic a heavy 4 miles ahead"); a first contact already inside ~8 NM and established gets the landing clearance in that same reply (never "continue approach" and the landing clearance seconds later); landing clearance close in: "runway 27L, surface wind ..., cleared to land" (UK: "runway X, cleared to land" with the wind). After landing: "vacate when able, contact Heathrow Ground <GMC of the vacating area>" (the script gives it). Ground gives the stand and the route: "taxi to stand 512 via …".
 TRANSFER CODES (handoff_to): DEL Delivery; GND Heathrow Ground (all three GMC; the script picks the channel); TWR Tower; DEP = London Control departure sector, and for ARRIVALS the intermediate Heathrow Director (INT N/S); APP = the final director FIN 120.400 only; ACC London Control (en-route and the TC arrival sectors). One transmission never holds more than one "contact ...".
 NIGHT (23:00-06:00 local): few movements; the night runway by the alternation programme; radar vectors as by day.
 
