@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VectorAI
 // @namespace    https://github.com/frietjesbeer
-// @version      1.7.18
+// @version      1.7.19
 // @description  AI air traffic control for GeoFS: a reasoning AI controller with full situational awareness, backed by computed routes, vectors, SIDs, frequencies and a safety checker.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -24,7 +24,7 @@
   // Real page window (GeoFS lives here). With @grant, `window` is Tampermonkey's sandbox.
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-  const VERSION = '1.7.18';
+  const VERSION = '1.7.19';
   const LS_KEY = 'aiAtc.settings.v1';
   const TICK_MS = 500;
   const LOG_MAX = 300;
@@ -6681,12 +6681,12 @@ ATC (Final): "easyJet four five Bravo Kilo, turn left heading two three zero, de
         { name: 'Heathrow Director', freq: '134.980', note: 'INT South · OCK, BIG (and easterly CPT departures)' },
         { name: 'Heathrow Director', freq: '120.400', note: 'FIN · final director' },
         { name: 'Heathrow Director', freq: '127.525', note: 'Director / Radar (AIP)' }] },
-      { g: 'London Control (arrivals, en-route)', rows: [
-        { name: 'London Control', freq: '119.780', note: 'BNN stack' },
-        { name: 'London Control', freq: '121.030', note: 'LAM stack' },
-        { name: 'London Control', freq: '134.125', note: 'OCK and BIG stacks' },
-        { name: 'London Control', freq: EGLL_ACC_ENR.N, note: 'en-route north' },
-        { name: 'London Control', freq: EGLL_ACC_ENR.S, note: 'en-route south, east, west' }] },
+      { g: 'London Control (area and terminal)', rows: [
+        { name: 'London Control', freq: '119.780', note: 'TC North · BNN stack' },
+        { name: 'London Control', freq: '121.030', note: 'TC Midlands · LAM stack' },
+        { name: 'London Control', freq: '134.125', note: 'TC South · OCK and BIG stacks' },
+        { name: 'London Control', freq: EGLL_ACC_ENR.N, note: 'AC bandbox (London)' },
+        { name: 'London Control', freq: EGLL_ACC_ENR.S, note: 'AC South (Worthing)' }] },
     ];
   }
   let EGLL_FACTS = null;
