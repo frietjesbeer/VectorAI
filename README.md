@@ -1,8 +1,10 @@
 # VectorAI
 
-This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked together with Claude and SayintentionsAI on this projecct and this is the early release.
+This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked together with Claude and SayintentionsAI on this project.
 
-### EGLL (London Heathrow) is currently in Beta, it has been added in the UI and you can test it out. Heathrow has almost been completed, everything works, you just might experience a few small problems.
+### New: EGLL (London Heathrow) is out of beta
+
+Heathrow now has full coverage, just like Schiphol and Charles de Gaulle: all three Ground areas, the London Control sectors, the four holding stacks (BNN, LAM, OCK, BIG) with Heathrow Director vectors, A380 taxi routes and the runway alternation.
 
 # What are the requirements for using this addon?
 
@@ -11,29 +13,29 @@ This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked 
 - An OpenAI account, you can create one at https://platform.openai.com/home
 - API credits, these can be bought on the same website
 - An API key, you paste it into the UI of VectorAI and it fires up
-- A [ChartFox](https://chartfox.org) account (free) is not neccesary, but highly recommended, since VectorAI mostly uses their charts
+- A [ChartFox](https://chartfox.org) account (free) is not necessary, but highly recommended, since VectorAI mostly uses their charts
 
 
 # How does it work?
 
 VectorAI uses an API key from OpenAI voice models, which makes sure you get the most realistic air traffic control possible.
 You generate an API key on https://platform.openai.com/home and buy credits for it.
-These credits are limited, because these models are really powerful and can't be free to use. 
+These credits are limited, because these models are really powerful and can't be free to use.
 Some people might say this shouldn't be a paid service (and I agree), but that is the only way you can have the most realistic experience possible.
 
 
-One cycle (arrival or departure) with full ATC coverage is between €0,50,- and €1,60.
+One cycle (arrival or departure) with full ATC coverage is between €0,50 and €1,60.
 
-# Troubelshooting
+# Troubleshooting
 
-If you´re having any trouble or ATC is not behaving like it should, press copy log in the bottom of the UI, select the issues tab with this repository and paste the log in the issue. Then just submit the issue and I will use the log to improve the addon.
+If you're having any trouble or ATC is not behaving like it should, press copy log in the bottom of the UI, select the issues tab with this repository and paste the log in the issue. Then just submit the issue and I will use the log to improve the addon.
 
 # Current support
 
-VectorAI currently supports EHAM (AMS) and LFPG (CDG) with full coverage. I am working on EGLL (LHR) and EDDF (FRA) for the next major update. Current version is V1.
+VectorAI currently supports EHAM (AMS), LFPG (CDG) and EGLL (LHR) with full coverage. I am working on EDDF (FRA) for the next major update. Current version is V1 (script version 1.7.18).
 
 
-Check out this PDF for instructions on both airports. [VectorAI Pilot Guide for EHAM & LFPG.pdf](https://github.com/user-attachments/files/35510158/VectorAI.Pilot.Guide.for.EHAM.LFPG.pdf)
+Check out the pilot guide for instructions on all three airports: [VectorAI Pilot Guide for EHAM, LFPG & EGLL.pdf](VectorAI%20Pilot%20Guide%20for%20EHAM%2C%20LFPG%20%26%20EGLL.pdf)
 
 The PDF is also in the files list of this repository.
 
@@ -60,5 +62,3 @@ VectorAI is an unofficial, fan-made addon for GeoFS. It is not affiliated with, 
 **Data sent to third parties.** While ATC is active, your microphone audio and flight data (position, altitude, callsign) are sent to OpenAI to generate replies. Weather, ATIS and traffic data are fetched from public services (aviationweather.gov, NOAA, atis.guru, Flightradar24). Their own terms and privacy policies apply.
 
 **No warranty.** This software is provided "as is", without warranty of any kind. Use it at your own risk. The author is not liable for any damage, costs or account issues resulting from its use.
-
-
