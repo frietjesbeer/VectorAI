@@ -32,7 +32,7 @@ If you're having any trouble or ATC is not behaving like it should, press copy l
 
 # Current support
 
-VectorAI currently supports EHAM (AMS), LFPG (CDG) and EGLL (LHR) with full coverage. I am working on EDDF (FRA) for the next major update. Current version is V1 (script version 1.7.18).
+VectorAI currently supports EHAM (AMS), LFPG (CDG) and EGLL (LHR) with full coverage. I am working on EDDF (FRA) for the next major update. Current version is V1 (script version 1.7.19).
 
 
 Check out the pilot guide for instructions on all three airports: [VectorAI Pilot Guide for EHAM, LFPG & EGLL.pdf](VectorAI%20Pilot%20Guide%20for%20EHAM%2C%20LFPG%20%26%20EGLL.pdf)
