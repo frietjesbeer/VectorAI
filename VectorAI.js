@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VectorAI
 // @namespace    https://github.com/frietjesbeer
-// @version      1.7.10
+// @version      1.7.18
 // @description  AI air traffic control for GeoFS: a reasoning AI controller with full situational awareness, backed by computed routes, vectors, SIDs, frequencies and a safety checker.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -24,7 +24,7 @@
   // Real page window (GeoFS lives here). With @grant, `window` is Tampermonkey's sandbox.
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-  const VERSION = '1.7.10';
+  const VERSION = '1.7.18';
   const LS_KEY = 'aiAtc.settings.v1';
   const TICK_MS = 500;
   const LOG_MAX = 300;
@@ -58,7 +58,7 @@
   const AIRPORTS = {
     EHAM: { name: 'Amsterdam Schiphol', lat: 52.3086, lon: 4.7639, elevFt: -11, radiusNm: 3, transitionAlt: 3000 },
     LFPG: { name: 'Paris Charles de Gaulle', lat: 49.0097, lon: 2.5479, elevFt: 392, radiusNm: 3, transitionAlt: 5000 },
-    EGLL: { name: 'London Heathrow', beta: true, lat: 51.4706, lon: -0.4619, elevFt: 83, radiusNm: 3, transitionAlt: 6000 },
+    EGLL: { name: 'London Heathrow', lat: 51.4706, lon: -0.4619, elevFt: 83, radiusNm: 3, transitionAlt: 6000 },
   };
   // landing clearance only inside this distance (and established), even as number one; the USA clears much earlier
   const landClrNm = () => (PK.landClrNm !== undefined ? PK.landClrNm : /^(K|PA|PH|PG)/.test(PK.icao) ? null : 8);
@@ -1251,6 +1251,17 @@
   }
   on('GO_AROUND', (d) => {
     if (!ctl || !ctl.arrival) return;
+    // KLM63T EGLL (v1.7.11): dipped to 1500 ft on the intercept ~10 NM out and climbed back to the cleared 3000 ft —
+    // that was taken for a go-around ("check altitude, turn left heading 038"). Further out than 5 NM, climbing back to
+    // (not above) the cleared level and not ordered to go around, it is an altitude correction.
+    const tg = state.telemetry, dThr = tg ? distToThrNm(tg, settings.arrRwy) : 0;
+    const ordered = ctl.gaOrder && Date.now() - ctl.gaOrder.t < 120000;
+    if (!ordered && tg && dThr > 5 && ctl.clearedAlt && (tg.altFt ?? 0) < ctl.clearedAlt + 300) {
+      flog(`climbed back towards the cleared ${Math.round(ctl.clearedAlt)} ft ${dThr.toFixed(1)} NM out — an altitude correction, not a go-around`);
+      emit('ATC_INFO', { message: 'Climb back to the cleared altitude on the approach — not treated as a go-around' });
+      ctl.gaFalse = Date.now();
+      return;
+    }
     ctl.pendingGA = Date.now(); ctl.gaFlown = Date.now(); ctl.onGs = false;
     startGa(state.telemetry);
     const ord = ctl.gaOrder && Date.now() - ctl.gaOrder.t < 120000;
@@ -1461,6 +1472,13 @@
     if (ctl.taxiVia && ctl.taxiVia.length) {
       const vs = new Set(ctl.taxiVia), b0 = bias;
       bias = (e, u, to, k) => { const c = b0 ? b0(e, u, to, k) : 1, m = e.name && vs.has(e.name) ? 0.15 : 1; return typeof c === 'number' ? c * m : [c[0] * m, c[1]]; };
+    }
+    // an A380 keeps to the Code F taxiways (Heathrow airfield map: yellow = Code F, red = Code E only; AIP A380 chart:
+    // Link 28 east of A and Taxiway S between S6 and S11 are not for the A380) — v1.7.15
+    if (PK.codeEOnly && AP.edges.length === PK.codeEOnly.length && /^A38/i.test(String(settings.aircraft || '').replace(/\s/g, ''))) {
+      if (AP._codeE !== PK.codeEOnly) { AP.edges.forEach((ed, i) => { ed.codeE = PK.codeEOnly[i] === 'E'; }); AP._codeE = PK.codeEOnly; }
+      const b1 = bias;
+      bias = (e, u, to, k) => { const c = b1 ? b1(e, u, to, k) : 1, m = e.codeE ? 30 : 1; return typeof c === 'number' ? c * m : [c[0] * m, c[1]]; };
     }
     const r = (AP.routeTurns && (AP.routeTurns(s0, target.node, bias, hdg, onStand) || (s0 !== s && AP.routeTurns(s, target.node, bias, null)))) || AP.route(s, target.node, bias);
     if (!r) return null;
@@ -1957,7 +1975,9 @@
         // the diagonal from the stack to it
         if (PK.dwFromSide && dw === o && o === 1) dX = b0.x;
         if (Math.abs(dX) < 2.8) dX = Math.sign(b0.x) * 2.8;               // room for the turn back
-        Q = Q.slice(0, Math.max(0, dw - o)).concat([at(dA, dX), at(want, 0)]);
+        // a leaning downwind (LAM S-turn) has no downwind end point of its own: from the turn back straight on to the base
+        const leanDw = PK.dwConverge && PK.dwConverge(rwy, r);
+        Q = Q.slice(0, Math.max(0, dw - o)).concat(leanDw ? [at(want, 0)] : [at(dA, dX), at(want, 0)]);
         A = want;
       } else {
         // coming in from the side: a recorded corner right next to the final is not a leg of its own
@@ -1969,7 +1989,8 @@
     const pts = Q.map((q, i) => (i === Q.length - 1 ? at(A, 0) : [q[0] + jit(), q[1] + jit()]));
     const joinA = rwyFrame({ p: pts[pts.length - 1] }, rwy).A;
     const route = { id: `${rwy}/${r.iaf}${r.tag ? '/' + r.tag : '#' + (list.indexOf(r) + 1)}`, rwy, iaf: r.iaf, tag: r.tag, pts, joinA, joinAlt: PK.joinAltFor ? PK.joinAltFor(rwy, joinA) : joinAltFor(joinA - 3),
-      switchNm: 0.8 + Math.random() * 1.6, cutNm: (Math.random() * 2 - 1) * 0.6, leadK: 0.9 + Math.random() * 0.25, capWant: wantCap };
+      switchNm: 0.8 + Math.random() * 1.6, cutNm: (Math.random() * 2 - 1) * 0.6, leadK: 0.9 + Math.random() * 0.25, capWant: wantCap,
+      conv: PK.dwConverge ? PK.dwConverge(rwy, r) || 0 : 0 };
     emit('ATC_INFO', { message: `Vector route ${route.id}: join the final ${joinA.toFixed(1)} NM out at ${route.joinAlt} ft` });
     return route;
   }
@@ -2049,7 +2070,7 @@
       const hA = ctl.vecHdg !== null && ctl.vecHdg !== undefined ? ctl.vecHdg : hdgNow;     // the heading it has been given
       const p1 = [t.p[0] + Math.sin(toRad(hA)) * NMM, t.p[1] + Math.cos(toRad(hA)) * NMM];
       const closing = Math.abs(rwyFrame({ p: p1 }).x) < ax - 0.03;
-      if (Math.abs(relW) > 135 && f.A > -6 && f.A < 18 && (closing || wid) && ax < (wid ? need + 0.5 : need)) {
+      if (!R.conv && Math.abs(relW) > 135 && f.A > -6 && f.A < 18 && (closing || wid) && ax < (wid ? need + 0.5 : need)) {
         ctl.widenKey = R.id; geo.legKey = `${R.id}#${k}:w`;
         return out('vector', wca(toward(195)));
       }
@@ -2090,12 +2111,35 @@
       // not at the corner of the recorded track. Until then the downwind heading stays.
       // a base leg that was given is flown until the intercept turn
       if (onBase && PK.baseAsIntercept && f.A > 6) { const rb = (((ctl.baseHdg - f.course + 540) % 360) - 180) * side; if (rb >= 15 && rb <= 45) return out('intercept', ctl.baseHdg); }
+      if (onBase && R.conv && f.A > 6) return out('intercept', ctl.baseHdg);          // the 180 base IS the intercept (LAM S-turn)
       if (onBase) return f.A > 5 && ax <= Math.max(need, 1.2) ? out('intercept', toward(ang)) : out('base', ctl.baseHdg);
       if (downwind && R.capWant && ctl.baseKey !== geo.legKey) {
         // the downwind heading was just given and the aircraft is still turning onto it: hold it (no turn back)
-        if (PK.steadyVectors && ctl.vecLegKey === geo.legKey && ctl.vecHdg !== null && ctl.vecHdg !== undefined && angleDiff(ctl.vecHdg, norm360(f.course + 180)) < 30 &&
+        // EGLL LAM S-turn (user, ETD67): the downwind closes in on the final — ~115 for 27L/R, not 090 — then a base of
+        // 180 with the ILS clearance (R.conv = degrees the downwind leans in towards the final)
+        let dwH = norm360(f.course + 180);
+        if (R.conv) {
+          // how far it leans in (10-30°, ideally ~25°): so that it has closed in to the room for the base about when the
+          // localizer would be met at the wanted distance; while still turning back, from where that turn will end
+          const gsC = Math.max(140, Math.min(320, t.gs ?? 220)), rC = (gsC * 0.5144) ** 2 / (9.81 * Math.tan(toRad(25))) / NMM;
+          const back = Math.abs(((hdgNow - f.course + 540) % 360) - 180) < 100;
+          const x0 = ax - (back ? 1.9 * rC : 0), a0 = f.A - (back ? 0.4 * rC : 0);
+          const lean = toDeg(Math.atan2(Math.max(0, x0 - (2 * rC + 1.5)), Math.max(1, R.capWant - 1 - a0)));
+          dwH = toward(180 - Math.max(10, Math.min(30, lean)));
+        }
+        if (PK.steadyVectors && ctl.vecLegKey === geo.legKey && ctl.vecHdg !== null && ctl.vecHdg !== undefined && angleDiff(ctl.vecHdg, dwH) < 30 &&
             angleDiff(hdgNow, ctl.vecHdg) > 8 && Date.now() - (ctl.vecAt || 0) < 60000) return out('vector', ctl.vecHdg);
         const react = (gs / 3600) * 14;                                   // decision, transmission and the pilot
+        if (R.conv) {
+          // LAM S-turn: the leaning downwind is flown until the base is due — at the wanted joining distance, or sooner
+          // when it has closed in to the room a 90° base and a 90° turn onto the localizer need — then ONE heading square
+          // to the final with the ILS clearance (user: 270, then 100-120, then 180 and cleared ILS)
+          const capS = f.A - react * Math.cos(toRad(rel)) + rNm - 1.8;
+          const room = 2 * rNm + 1.2 + react * Math.max(0, side * Math.sin(toRad(rel)));
+          if (capS < R.capWant - 0.3 && ax > room) return out('vector', ctl.vecHdg !== null && ctl.vecHdg !== undefined && angleDiff(ctl.vecHdg, dwH) < (PK.dwKeepDeg || 40) ? ctl.vecHdg : wca(dwH));
+          ctl.baseKey = geo.legKey; ctl.baseSide = side; ctl.baseHdg = mag5(wca(toward(90)));
+          return out('intercept', ctl.baseHdg);
+        }
         const single = ax <= Math.max(need, 1.2) + 1.6;                   // a base leg would last under ~25 s: one turn
         let cap;
         if (single) {
@@ -2104,7 +2148,7 @@
           const left = Math.max(0, ax - Math.max(0, closes) - Math.max(0, react * side * Math.sin(toRad(rel))));
           cap = f.A - along - left / Math.tan(toRad(ang));
         } else cap = f.A - react * Math.cos(toRad(rel)) + rNm - 1.8;      // a square base, then the intercept turn
-        if (cap < R.capWant - 0.3) return out('vector', ctl.vecHdg !== null && ctl.vecHdg !== undefined && angleDiff(ctl.vecHdg, norm360(f.course + 180)) < (PK.dwKeepDeg || 40) ? ctl.vecHdg : wca(norm360(f.course + 180)));
+        if (cap < R.capWant - 0.3) return out('vector', ctl.vecHdg !== null && ctl.vecHdg !== undefined && angleDiff(ctl.vecHdg, dwH) < (PK.dwKeepDeg || 40) ? ctl.vecHdg : wca(dwH));
         if (single) return out('intercept', toward(ang));
       } else if (f.A > 5 && ax <= Math.max(need, 1.2)) return out('intercept', toward(ang));
       // Not there yet. Off to the side of the joining point: a BASE leg — one fixed heading square to the final (leaning
@@ -2121,6 +2165,7 @@
         }
         // a "base" that already closes the final at an intercept angle IS the intercept: clear the approach with it
         if (PK.baseAsIntercept && f.A > 6) { const rb = (((ctl.baseHdg - f.course + 540) % 360) - 180) * side; if (rb >= 15 && rb <= 45) return out('intercept', ctl.baseHdg); }
+        if (R.conv && f.A > 6 && downwind) return out('intercept', ctl.baseHdg);
         return out('base', ctl.baseHdg);
       }
       // beyond the route's joining point (extra track miles): the turn back is the intercept itself
@@ -2147,7 +2192,13 @@
     const lad = PK.descLadder || [7000, 3000, 2000];
     let tgtAlt = Math.max(jAlt, lad.find((a) => a <= room) || lad[lad.length - 1]);
     // a step that would follow within ~1.5 minutes is given now ("descend 4000" and "3000" 54 s apart, EGLL v1.6.6)
-    const look = Math.max(3, ((t && t.gs) || 200) / 60 * 1.5);
+    let look = Math.max(3, ((t && t.gs) || 200) / 60 * 1.5);
+    // nearing the cleared level while descending: the next step that will be due soon is given now, before the aircraft
+    // levels off (user v1.7.14: "6000, level, 5000, level, 4000")
+    const nearing = t && ctl.clearedAlt && (t.vs ?? 0) < -300 && (t.altFt ?? 0) - ctl.clearedAlt < levelLeadFt(t) && (t.altFt ?? 0) > ctl.clearedAlt;
+    if (nearing) look += ((t.gs || 200) / 60) * 1.5;
+    const roomN = nearing ? gsAltFt(Math.max(0, rem - look)) - 1000 : room;
+    if (roomN < room) tgtAlt = Math.max(jAlt, lad.find((a) => a <= roomN) || lad[lad.length - 1]);
     if (PK.descPlan && v.route) tgtAlt = Math.max(jAlt, Math.min(tgtAlt, PK.descPlan(rem - look, jAlt)));
     // too high for the track miles left: straight down to the joining altitude, expedited
     const hc = highCheck(t, v);
@@ -2556,7 +2607,13 @@
       if (fix && SID_FIX[fix]) A.push(`Shortcut if useful: "proceed direct ${FIX_SPOKEN[fix] || fix.charAt(0) + fix.slice(1).toLowerCase()}" (direct_to ${fix}).`);
     }
     if (ctl.arrival && !t.onGround) {
-      if (u === 'ACC' && !ctl.star) { const s = pickStar(t), sa = PK.starAltFt || 10000; A.push(`Arrival: "${sayProc(s)} arrival, ${altVerb(sa, t)} ${sayAlt(sa)}, expect vectors ILS approach runway ${sayRwy(PK.arrRwyFor ? PK.arrRwyFor(iafOf(s)) || settings.arrRwy : settings.arrRwy)}" (cleared_altitude_ft ${sa}, star ${s}).`); }
+      if (u === 'ACC' && ctl.accStage === 'enr') {
+        const s = ctl.star || pickStar(t), ea = PK.accEnrAltFt || 15000;
+        if (!ctl.star) A.push(`You are the London Control EN-ROUTE sector: "${sayProc(s)} arrival, ${altVerb(ea, t)} ${sayAlt(ea)}" (cleared_altitude_ft ${ea}, star ${s}) — no lower: the stack sector gives the descent to ${sayAlt(PK.starAltFt || 8000)} and "expect vectors" later. NO transfer: the script transfers the aircraft to the stack sector at the right point.`);
+        else A.push(`En-route sector: the STAR is given; the transfer to the stack sector comes from the script (passing about ${sayAlt(PK.accEnrHandFt || 20000)} or ~${PK.accEnrHandNm || 55} NM before ${iafOf(ctl.star)}). No other transfer, no descent below ${sayAlt(PK.accEnrAltFt || 15000)}.`);
+      }
+      if (u === 'ACC' && ctl.accStage === 'stack' && ctl.star && (ctl.clearedAlt || 99999) > (PK.starAltFt || 8000)) A.push(`You are the London Control STACK sector (${iafOf(ctl.star)}): on the check-in "descend ${sayAlt(PK.starAltFt || 8000)}, expect vectors ILS approach runway ${sayRwy(settings.arrRwy)}" (cleared_altitude_ft ${PK.starAltFt || 8000}); the STAR stays.`);
+      if (u === 'ACC' && !ctl.star && ctl.accStage !== 'enr') { const s = pickStar(t), sa = PK.starAltFt || 10000; A.push(`Arrival: "${sayProc(s)} arrival, ${altVerb(sa, t)} ${sayAlt(sa)}, expect vectors ILS approach runway ${sayRwy(PK.arrRwyFor ? PK.arrRwyFor(iafOf(s)) || settings.arrRwy : settings.arrRwy)}" (cleared_altitude_ft ${sa}, star ${s}).`); }
       const SH = u === 'ACC' && ctl.star ? stackHoldNow(t) : null;
       if (SH && !SH.released) A.push(`HOLDING at the ${SH.fix} stack (${SH.pub}), expected onward clearance ${SH.eatZ}Z${SH.told ? '' : ` — not yet told: "hold at ${FIX_SPOKEN[SH.fix] || SH.fix}, ${sayAlt(PK.starAltFt || 8000)}, expect onward clearance at ${sayDigits(SH.eatZ)}" (holding: true)`}. NO transfer to ${PK.approachName} before that (you will be told); if the pilot asks how the hold goes: ${SH.pub}.`);
       else if (u === 'ACC' && ctl.star) A.push(PK.adviceIaf ? PK.adviceIaf(t) : `Near IAF ${iafOf(ctl.star)}: "contact Schiphol Approach ${sayFreq(approachFreq())}" (handoff_to DEP — Schiphol Approach works that channel; ${approachFreq() === '119.055' ? 'ARTIP traffic' : 'SUGOL/RIVER traffic'}).`);
@@ -2782,7 +2839,18 @@
     if (byUnit === 'GND') {
       const cut = currentCut(t);
       if (cut && cut.p && low.includes('hold short of runway ' + sayRwy(cut.rwy).toLowerCase()) && !(ctl.xing && ctl.xing.rwy === cut.rwy && !ctl.xing.cleared)) {
-        ctl.xing = { rwy: cut.rwy, p: cut.p, gnd: UNITS.GND.freq, at: Date.now(), cleared: false };
+        // after the crossing the aircraft is in the Ground area on the far side (KLM63T EGLL: across 09R at N4E is
+        // GMC 2 south; Tower sent it back to GMC 1, which then cleared it to a departure holding point — v1.7.11)
+        let gnd = UNITS.GND.freq;
+        const R0 = AP && AP.runways && AP.runways[cut.rwy];
+        if (PK.groundFreqAt && R0 && R0.thr && R0.end) {
+          const dx = R0.end[0] - R0.thr[0], dy = R0.end[1] - R0.thr[1], L2 = dx * dx + dy * dy || 1;
+          const k = ((cut.p[0] - R0.thr[0]) * dx + (cut.p[1] - R0.thr[1]) * dy) / L2;
+          const q = [R0.thr[0] + k * dx, R0.thr[1] + k * dy], vx = q[0] - cut.p[0], vy = q[1] - cut.p[1], vl = Math.hypot(vx, vy) || 1;
+          const far = [q[0] + (vx / vl) * 250, q[1] + (vy / vl) * 250];
+          gnd = PK.groundFreqAt(far) || gnd;
+        }
+        ctl.xing = { rwy: cut.rwy, p: cut.p, gnd, at: Date.now(), cleared: false };
         emit('ATC_INFO', { message: `Hold short of runway ${cut.rwy}: the crossing is with Tower ${towerFreqFor(cut.rwy)}` });
       }
     }
@@ -2797,7 +2865,7 @@
     if (!x || x.cleared || !x.p || !AP || !t || !t.p) return null;
     const d = AP.dist(t.p, x.p), gs = t.gs ?? 0, ms = gs * 0.5144;
     if (d < 180 && gs < 8) return { d: Math.round(Math.max(0, d - 90)), s: 0, at: true };
-    const lead = 90 + Math.min(280, Math.max(110, ms * 14));
+    const lead = 90 + taxiLeadM(t, 25);
     const dir = t.track ?? t.hdg;
     const toward = gs > 3 && dir !== null && dir !== undefined && angleDiff(brgXY(t.p, x.p), dir) < 60;
     return d < lead && toward ? { d: Math.round(Math.max(0, d - 90)), s: Math.round(Math.max(0, d - 90) / Math.max(ms, 1)), at: false } : null;
@@ -2849,13 +2917,13 @@
     }
     // a crossing goes to Tower ~10-15 s before the hold, not on the readback of the taxi clearance (UAE1, EGLL)
     if (d.action === 'transmit' && s.handoff_to === 'TWR' && ctl.unit === 'GND' && t && t.onGround && ctl.xing && !ctl.xing.cleared && !approachingCrossing(t))
-      errs.push(`not yet: Ground keeps the aircraft until it is about 10-15 s from the hold short of runway ${ctl.xing.rwy} — the script calls you then; leave out "contact ..." and handoff_to`);
+      errs.push(`not yet: Ground keeps the aircraft until it is about half a minute from the hold short of runway ${ctl.xing.rwy} — the script calls you then; leave out "contact ..." and handoff_to`);
     // one climb per unit: no second, higher level seconds after the first one (KLM695 EHAM: FL100 then FL160 16 s later,
     // FL240 then FL380 17 s later) — unless the pilot asked for it
     {
       const na = num(s.cleared_altitude_ft), heard = trigger && trigger.type === 'pilot' ? String(trigger.transcript || trigger.text || '') : '';
       if (d.action === 'transmit' && !arrival && t && !t.onGround && na !== null && ctl.clearedAlt && na > ctl.clearedAlt + 100 && ctl.altUnit === ctl.unit &&
-        ctl.altAt && Date.now() - ctl.altAt < 120000 && (t.altFt ?? 0) < ctl.clearedAlt - 2000 && !/\b(higher|request\w*\W+(\w+\W+){0,2}(climb|flight level|level))\b/i.test(heard))
+        ctl.altAt && Date.now() - ctl.altAt < 120000 && (t.altFt ?? 0) < ctl.clearedAlt - Math.max(2000, levelLeadFt(t) + 300) && !/\b(higher|request\w*\W+(\w+\W+){0,2}(climb|flight level|level))\b/i.test(heard))
         errs.push(`no second climb now: you cleared ${shortAlt(ctl.clearedAlt)} ${Math.round((Date.now() - ctl.altAt) / 1000)} s ago and the aircraft is still well below it — one climb per unit; a correct readback gets silence`);
     }
     if (d.action === 'transmit' && /\bstop climb\b/i.test(d.text || '') && /\bclimb (flight level|altitude|to)\b/i.test((d.text || '').replace(/stop climb[^,.]*/i, '')))
@@ -2910,6 +2978,10 @@
       if (bad) errs.push(`runway ${bad} is IN USE: Ground does not clear the crossing — the clearance ends "hold short of runway ${sayRwy(bad)}"; Tower clears the crossing`);
     }
     if (t && t.onGround && ctl.unit === 'TWR' && ctl.xing && !ctl.xing.cleared && (s.lineup || s.takeoff_cleared)) errs.push(`the aircraft is only crossing runway ${ctl.xing.rwy} — no line-up or take-off`);
+    if (s.taxi === 'to_holding_point' && state.hasFlown && ctl.arrival && t && t.onGround) {
+      const sp = standTaxiPhrase(t, ctl.arrStand || assignStand());
+      errs.push(`this is an ARRIVAL taxiing in to stand ${ctl.arrStand || ''} — never a holding point or departure runway: ${sp ? `"${sp.full}"` : 'the route to the stand'} (taxi: to_stand)`);
+    }
     if (s.taxi === 'to_holding_point' && d.text) {
       const txc = departureTaxiPhrase(t);
       if (txc && txc.cut && !lowT.includes('hold short of runway ' + sayRwy(txc.cut.rwy).toLowerCase())) errs.push(`the route crosses runway ${txc.cut.rwy}, which is in use: Ground clears only up to it — say it like this: "${txc.full}"`);
@@ -3090,6 +3162,7 @@
     if (s.cancel_heading) ctl.vecHdg = null;
     if (s.star && ALL_STARS.includes(s.star)) ctl.star = s.star;
     if (num(s.cleared_altitude_ft) === (PK.starAltFt || 10000) && ctl.arrival && ctl.unit === 'ACC' && !ctl.star) ctl.star = pickStar(t);
+    if (num(s.cleared_altitude_ft) && ctl.accStage === 'enr' && ctl.arrival && ctl.unit === 'ACC' && !ctl.star) ctl.star = pickStar(t);
     if (s.approach_cleared) { if (ctl.ga) ctl.ga.done = true; if (!ctl.approachCleared) flog(`cleared ILS approach runway ${settings.arrRwy}`); ctl.approachCleared = true; ctl.vecHdg = null; ctl.holding = false; }
     if (s.transition) {
       const nt = NIGHT_TRANS[settings.arrRwy];
@@ -3173,6 +3246,18 @@
     return rem;
   }
   // Departing aircraft on Ground close to its holding point: { d metres, s seconds, at } — or null
+  // How far before a stop the transfer to Tower must start (v1.7.14, user: "send me to Tower before I am braking for the
+  // holding point, dynamically"): decision + speech + readback + switching take ~30 s at taxi speed, plus the distance the
+  // aircraft needs to slow down (~0.6 m/s²). The speed is the recent highest, so slowing down does not shrink it.
+  function taxiLeadM(t, secs) {
+    const now = Date.now(), gs = t.gs ?? 0;
+    if (!ctl.taxiV || now - ctl.taxiV.t > 20000 || gs >= ctl.taxiV.v) ctl.taxiV = { v: gs, t: now };
+    const ms = Math.max(gs, ctl.taxiV.v) * 0.5144;
+    return Math.min(750, Math.max(220, ms * (secs || 30) + (ms * ms) / (2 * 0.6)));
+  }
+  // How early, before levelling off, the next level is given: ~45 s of the present vertical speed plus 300 ft, so the
+  // pilot hears it while still climbing or descending, not as the aircraft levels off (v1.7.14)
+  function levelLeadFt(t) { return Math.min(4000, Math.max(1500, Math.abs(t.vs ?? 0) * 0.75 + 300)); }
   function approachingHold(t) {
     if (!ctl || !ctl.taxi || ctl.taxi.kind !== 'dep' || !ctl.taxi.holdP || !AP || !t || !t.p) return null;
     const d = AP.dist(t.p, ctl.taxi.holdP), gs = t.gs ?? 0, ms = gs * 0.5144;
@@ -3180,10 +3265,10 @@
     // along the route when the aircraft follows it: the last corner before the holding point does not hide it
     const rem = alongPathRemaining(ctl.taxi.path, t.p);
     if (rem !== null && gs > 3) {
-      const leadR = Math.min(330, Math.max(150, ms * 21));   // decision + transmission take ~8 s: it ends 10-15 s out
+      const leadR = taxiLeadM(t, 30);
       return rem < leadR ? { d: Math.round(rem), s: Math.round(rem / Math.max(ms, 1)), at: false } : null;
     }
-    const lead = Math.min(330, Math.max(150, ms * 21));
+    const lead = taxiLeadM(t, 30);
     const dir = t.track ?? t.hdg;
     const toward = gs > 3 && dir !== null && dir !== undefined && (d < 60 || angleDiff(brgXY(t.p, ctl.taxi.holdP), dir) < 55);
     return d < lead && toward ? { d: Math.round(d), s: Math.round(d / Math.max(ms, 1)), at: false } : null;
@@ -3226,13 +3311,20 @@
     if (['enroute', 'departing'].includes(ctl.status) && !t.onGround && di && PACKS[di.icao] && (di.icao !== PK.icao || destHere) && AIRPORTS[di.icao] &&
         distNm(t.lat, t.lon, AIRPORTS[di.icao].lat, AIRPORTS[di.icao].lon) < 160) {
       const from = destHere ? (PACKS[ctl.originIcao] ? PACKS[ctl.originIcao].full : ctl.originIcao) : PK.full;
+      // the unit the pilot is talking to hands him over (Amsterdam Radar → London Control at the boundary), on its own
+      // frequency — before, nobody said anything and only a note told the pilot to call (KLM63T, v1.7.11)
+      const handBy = !destHere && ctl.checkedIn && ['ACC', 'DEP'].includes(ctl.unit) && UNITS[ctl.unit] && sameChannel(com.active, UNITS[ctl.unit].freq) ? com.active : null;
       if (!destHere) { usePack(di.icao); saveSettings(); }
       setStatus('inbound');
       ctl.star = null; ctl.sid = null; ctl.clearedAlt = null; ctl.vecHdg = null; ctl.arrStand = null; ctl.released = false;
       UNITS.ACC.freq = ACC_FREQ_BY_IAF[nearestIaf(t)] || UNITS.ACC.freq;
+      // EGLL: first the en-route sector of London Control (STAR, descent to ~FL150), then the stack sector (v1.7.11)
+      ctl.accStage = null;
+      if (PK.accEnroute) { UNITS.ACC.freq = PK.accEnroute(t); ctl.accStage = 'enr'; }
       ctl.prevUnit = null; ctl.unit = 'ACC'; ctl.checkedIn = false; ctl.handoffAt = now; ctl.nudged = false; ctl.autoSwitch = true;
       flog(`left ${from}; now inbound to ${PK.full} — ${UNITS.ACC.name} ${UNITS.ACC.freq} has the aircraft (STAR, then vectors)`);
       emit('ATC_INFO', { message: `Inbound ${PK.full}: call ${UNITS.ACC.name} ${UNITS.ACC.freq}` });
+      if (handBy) { ctl.nudged = true; say(`${spokenCallsign()}, contact ${UNITS.ACC.name} ${sayFreq(UNITS.ACC.freq)}.`, true, handBy); }
       refreshRunways();
     }
     // Silent bookkeeping
@@ -3257,6 +3349,11 @@
 
     if (PK.depSelfSwitch === false && ctl.unit === 'TWR' && state.hasFlown && !t.onGround && !ctl.arrival && !['returning', 'diverting'].includes(ctl.status) && !ctl.emergency && (t.aglFt ?? t.altFt ?? 0) > 800)
       fireOnce('todep', `Airborne and climbing (${Math.round(t.altFt ?? 0)} ft): Tower transfers the departure now — "contact ${UNITS.DEP.name} ${sayFreq(depFreqFor(ctl.sid))}" (handoff_to DEP).`);
+    // already switched to Ground by himself (KLM63T EGLL: Tower's "vacate, contact Ground" went out on 118.705 after he
+    // had left it): no transmission, Ground has him
+    if (PK.gndSelfSwitch === false && ctl.unit === 'TWR' && state.hasFlown && t.onGround && state.phase === 'TAXI_IN' && unitForFreq(com.active) === 'GND' && !ctl.xing) {
+      ctl.prevUnit = 'TWR'; ctl.unit = 'GND'; ctl.checkedIn = false; ctl.handoffAt = now; ctl.fired.vacate = now;
+    }
     if (PK.gndSelfSwitch === false && ctl.unit === 'TWR' && state.hasFlown && t.onGround && state.phase === 'TAXI_IN' && (t.gs ?? 99) < 40)
       fireOnce('vacate', `The aircraft has landed and slowed down (vacating the runway): Tower transfers it now — "vacate when able, contact ${gndName(groundFreqForRunway(settings.arrRwy))} ${sayFreq(groundFreqForRunway(settings.arrRwy))}" (handoff_to GND).`);
     // which side of the final the inbound approached from (picks the go-around pattern for runway 27)
@@ -3335,7 +3432,7 @@
     }
 
     // Ground
-    // Transfer to Tower some 10-15 s before the holding point, not once the aircraft is standing there
+    // Transfer to Tower ~30 s plus the braking distance before the holding point (taxiLeadM), not once it is braking
     const ah = u === 'GND' && !state.hasFlown ? approachingHold(t) : null;
     if (ah) {
       if (fireOnce('athold:' + ctl.taxi.holdName, ah.at ? `The aircraft is at holding point ${ctl.taxi.holdName || ''} runway ${ctl.taxi.rwy}, still on your Ground frequency — transfer it to Tower now: "contact ${UNITS.TWR.name} ${sayFreq(towerFreqFor(settings.depRwy))}" (handoff_to TWR).`
@@ -3354,7 +3451,7 @@
 
     // Departure climb / Radar
     if (!t.onGround && !ctl.arrival && ctl.status !== 'diverting' && (u === 'DEP' || u === 'ACC') && ctl.clearedAlt &&
-        ctl.clearedAlt < ctl.cruiseFt && (t.altFt ?? 0) > ctl.clearedAlt - 1500 && (t.vs ?? 0) > 300) {
+        ctl.clearedAlt < ctl.cruiseFt && (t.altFt ?? 0) > ctl.clearedAlt - levelLeadFt(t) && (t.vs ?? 0) > 300) {
       if (fireOnce('climb:' + ctl.clearedAlt, `Departure is approaching its cleared level ${shortAlt(ctl.clearedAlt)} (now ${Math.round(t.altFt)} ft, climbing). Final cruise level requested ${shortAlt(ctl.cruiseFt)}.`)) return;
     }
     if (u === 'ACC' && !ctl.arrival && (ctl.status === 'departing') && dAp > 100 && !ctl.released) {
@@ -3384,6 +3481,16 @@
       if (u === 'ACC' && ctl.star) {
         const ip = IAF_POS[iafOf(ctl.star)];
         const dIaf = distNm(t.lat, t.lon, ip[0], ip[1]);
+        if (ctl.accStage === 'enr' && ctl.checkedIn && !ctl.awaitingReadback && now - (ctl.lastPilotAt || 0) > 4000 && now - ctl.lastSpokeAt > 8000 &&
+            ((t.altFt ?? 99999) < (PK.accEnrHandFt || 20000) + 300 || dIaf < (PK.accEnrHandNm || 55))) {
+          const f = ACC_FREQ_BY_IAF[iafOf(ctl.star)] || UNITS.ACC.freq;
+          ctl.accStage = 'stack'; UNITS.ACC.freq = f;
+          ctl.expectFreq = f; ctl.checkedIn = false; ctl.handoffAt = now; ctl.nudged = true;
+          flog(`en-route sector → stack sector ${f} (${Math.round(t.altFt ?? 0)} ft, ${Math.round(dIaf)} NM before ${iafOf(ctl.star)})`);
+          say(`${spokenCallsign()}, contact ${UNITS.ACC.name} ${sayFreq(f)}.`, true);
+          return;
+        }
+        if (ctl.accStage === 'enr') return;   // nothing else from the en-route sector
         const H = stackHoldNow(t, dIaf);
         if (H && !H.told && dIaf < 40 && fireOnce('hold:' + H.fix, `Arrival delay at the ${H.fix} stack (morning peak): hold the aircraft at the stack — "hold at ${FIX_SPOKEN[H.fix] || H.fix}, ${sayAlt(PK.starAltFt || 8000)}, expect onward clearance at ${sayDigits(H.eatZ)}" (holding: true). The published hold: ${H.pub}.`)) return;
         if (H && !H.released) return;
@@ -3419,7 +3526,7 @@
         const vv = vectorPlan(t, ctl.vecLeg);
         const dThr = distToThrNm(t, settings.arrRwy);
         if (vv && now - (ctl.checkedInAt || 0) > 60000 && ((['base', 'intercept', 'established'].includes(vv.phase) && (vv.remainingNm || dThr) < 30) || dThr < 18 || (PK.finalXferNm && ctl.vecHdg !== null && (vv.remainingNm || dThr) < PK.finalXferNm)) &&
-            fireOnce('toarrival', `Inbound aircraft is entering the final approach vector area (${vv.phase} leg); ${PK.approachName} normally transfers it to ${UNITS.APP.name} now ("contact ${UNITS.APP.name} ${sayFreq(UNITS.APP.freq)}${PK.callsignOnly === false ? '' : ', report callsign only'}" — handoff_to APP).`)) return;
+            fireOnce('toarrival', `${ctl.fired.toarrival ? 'STILL on your frequency — ' : ''}Inbound aircraft is entering the final approach vector area (${vv.phase} leg); ${PK.approachName} normally transfers it to ${UNITS.APP.name} now ("contact ${UNITS.APP.name} ${sayFreq(UNITS.APP.freq)}${PK.callsignOnly === false ? '' : ', report callsign only'}" — handoff_to APP).`, 60000)) return;
       }
       if (vectoring) {
         const v = vectorPlan(t);
@@ -3503,6 +3610,25 @@
 
   // Is this more than a readback? (question, request, report, disagreement)
   // the frequency in a readback, if one is clearly there ("one two niner decimal four three zero", "129.43")
+  // Speech recognition drops or mishears digits of a frequency: "119.30" for 119.230, "118.75" for 118.705. A readback
+  // only counts as wrong when the MHz differ (119.430 for 129.430) or the rest is more than one digit off and not the
+  // same digits with some left out (user, v1.7.13: "he very often thinks I said it wrong while it was right").
+  function freqHeardAs(want, heard) {
+    if (!heard) return true;
+    const a = String(want).replace('.', '').replace(/0+$/, ''), b = String(heard).replace('.', '').replace(/0+$/, '');
+    if (!b || a.startsWith(b) || sameChannel(heard, want)) return true;
+    if (b.length >= 3 && a.slice(0, 3) !== b.slice(0, 3)) return false;   // another MHz (119.430 for 129.430): really wrong
+    // exactly another channel of this airport (118.505 for 118.705: the other Tower): wrong
+    const known = [].concat(...Object.values(UNITS || {}).map((u) => [u.freq].concat(u.alt || []))).filter(Boolean);
+    if (known.some((f) => !sameChannel(f, want) && sameChannel(f, heard))) return false;
+    let i = 0; for (const c of a) if (c === b[i]) i++;
+    if (i === b.length && b.length >= 4) return true;                 // the digits heard, in order, with some dropped
+    const d = Array.from({ length: a.length + 1 }, (_, r) => [r]);       // edit distance
+    for (let c = 1; c <= b.length; c++) d[0][c] = c;
+    for (let r = 1; r <= a.length; r++) for (let c = 1; c <= b.length; c++)
+      d[r][c] = Math.min(d[r - 1][c] + 1, d[r][c - 1] + 1, d[r - 1][c - 1] + (a[r - 1] === b[c - 1] ? 0 : 1));
+    return d[a.length][b.length] <= 1;                                  // one digit misheard
+  }
   function readbackFreq(tx) {
     const W = { zero: '0', oh: '0', one: '1', two: '2', too: '2', three: '3', tree: '3', four: '4', fower: '4', five: '5', fife: '5', six: '6', seven: '7', eight: '8', nine: '9', niner: '9' };
     const toks = String(tx || '').toLowerCase().replace(/(\d)\.(\d)/g, '$1 . $2').split(/[\s,]+/);
@@ -3540,7 +3666,11 @@
     // Area control sectors are representative: on a first call the channel the pilot uses is the one in use
     if (tuned === 'ACC' && !sameChannel(pfreq, UNITS.ACC.freq) && !(ctl.unit === 'ACC' && !ctl.autoSwitch && ctl.handoffAt && Date.now() - ctl.handoffAt < 600000)) {
       const ch = (UNITS.ACC.alt || []).find((x) => sameChannel(x, pfreq));
-      if (ch) { UNITS.ACC.freq = ch; emit('ATC_INFO', { message: `${UNITS.ACC.name} ${ch} takes the flight` }); }
+      if (ch) {
+        UNITS.ACC.freq = ch; emit('ATC_INFO', { message: `${UNITS.ACC.name} ${ch} takes the flight` });
+        if (ctl.accStage && Object.values(ACC_FREQ_BY_IAF || {}).some((f) => sameChannel(f, ch))) ctl.accStage = 'stack';
+        else if (ctl.accStage === 'stack' && PK.accEnroute && ctl.arrival) ctl.accStage = 'enr';
+      }
     }
     // Still on the channel he was sent away from and he missed it: the station there says it again
     if (tuned && ctl.handoffAt && Date.now() - ctl.handoffAt < 180000 && !sameChannel(pfreq, UNITS[ctl.unit].freq) && (tuned === ctl.prevUnit || tuned === ctl.unit) && transcript) {
@@ -3573,13 +3703,15 @@
       // a frequency read back clearly wrong ("one one niner decimal four three zero" for 129.430) is corrected
       const rf = readbackFreq(transcript), want = UNITS[ctl.unit].freq;
       // spoken digits that fit the start of the frequency are fine ("one two one eight" = 121.805)
-      const fits = (f) => { const a = String(f).replace('.', ''), b = rf.replace('.', '').replace(/0+$/, ''); return a.startsWith(b) || sameChannel(rf, f); };
+      const fits = (f) => freqHeardAs(f, rf);
       if (rf && rf.replace('.', '').length >= 4 && !fits(want) && !(UNITS[ctl.unit].alt || []).some(fits)) {
         emit('ATC_INFO', { message: `Wrong frequency read back (${rf} instead of ${want}) — corrected` });
         say(`${spokenCallsign()}, negative, ${unitName()} ${sayFreq(want)}.`, true, pfreq);
         return;
       }
-      if (!pilotNeedsAnswer(transcript)) {
+      // the right frequency read back (also "…, when ready for push" — KLM63T got "correct, contact Ground …" again, v1.7.11)
+      const rbOk = rf && rf.replace('.', '').length >= 4 && (fits(want) || (UNITS[ctl.unit].alt || []).some(fits)) && !/\b(request(ing)?|say again|confirm|which|what)\b|\?/i.test(transcript);
+      if (rbOk || !pilotNeedsAnswer(transcript)) {
         ctl.awaitingReadback = false; ctl.freqRbAt = Date.now();
         emit('ATC_INFO', { message: 'Readback of the frequency change — no reply (switch to ' + UNITS[ctl.unit].freq + ')' });
         return;
@@ -3633,7 +3765,17 @@
   }
 
 
-  const currentWind = (t) => (t && t.wind) || rwyState.metarWind || simWind;
+  // "Surface wind" (ATIS, take-off and landing clearances): GeoFS gives the wind AT THE AIRCRAFT, so high up that is the
+  // wind aloft — ETD67: the ATIS at FL160 said 310/29, Tower on final 170/6 (v1.7.17). Only a GeoFS reading near the
+  // ground counts as surface wind; it is kept for this airport, and without one the METAR wind is used — so the ATIS
+  // and Tower always say the same wind.
+  let sfcWind = null;
+  const currentWind = (t) => {
+    const low = t && (t.onGround || (t.aglFt != null && t.aglFt < 500));
+    if (low && t.wind) { sfcWind = { w: t.wind, at: Date.now(), icao: PK.icao }; return t.wind; }
+    if (sfcWind && sfcWind.icao === PK.icao && Date.now() - sfcWind.at < 45 * 60000) return sfcWind.w;
+    return rwyState.metarWind || (t && t.wind) || simWind;
+  };
   const qnh = () => (rwyState.qnh ? Math.round(rwyState.qnh) : 1013);
   const sayQnh = () => 'QNH ' + sayDigits(String(qnh()).padStart(4, '0'));
 
@@ -6294,8 +6436,47 @@ ATC (Final): "easyJet four five Bravo Kilo, turn left heading two three zero, de
   // ---- Ground: three GMC areas; a route that leaves one is cleared up to an intermediate point ("hold short of X")
   // and transferred some 10-15 s before it gets there; the next GMC gives the rest
   const egllHint = () => (state.hasFlown ? (EGLL_NORTH_RWY(settings.arrRwy) ? EGLL_GMC.G1 : EGLL_GMC.G2) : (EGLL_NORTH_RWY(settings.depRwy) ? EGLL_GMC.G1 : EGLL_GMC.G2));
-  function egllSector(p, hint) {
+  // GMC areas from Heathrow's Ground Movement Control Map (June 2025, v12), one digit per taxi edge (1/2/3 = GMC 1/2/3):
+  // the map was laid over the model (fitted on the taxiway lines) and each edge took the area it lies in; edges between
+  // a runway and its parallel taxiway take the area next to them; GMC 3 ends at Taxiway E on A/B south (IVAO standing
+  // agreement "hold short of Echo", the map's line runs just west of E) (user's chart, v1.7.15)
+  const EGLL_GMC_EDGES = '3333333333333333333333333333333332222223333333333331111111111111222222222222333333333333322222222222222222222211111111222211121111111113311121111111111111112222221111111111133333333333333311111111111133311111111111111122222222222111111111111111111333333333233333333322222222222221111111111111111333222222222222222333333331111111122222222222211111111111111111111111111112222222222211333333332222222222222222222222333333333332222222111112111122222222222222222222222222222222333333333333133333331111111222211111111111111122211113333333333333331111213333333332222211111333333333333333333333333311111122222222222222222211111111111111111111111111111111222222222222221332222222222222222333333333333332222223233233333223333333333333222222222222222222222222222222222222233333332222222222222222222222333321333333333311111111111333311222222111111111111111111111111111111122222222222221111111111111111111113333311111111111133333332222222222222222222222221112222333333333333222222222222222222221333322222222322221111111111111111111122222211122222222333333333332222222222222222222233333333313333333333333333333333321111111133332222222222222222222222222222313333333311222222222222222221111111133331111111111222222223221111211111111333332222222222222222222222222211122222222211111222222222222231111122222222222222222222222222222222331222222222222221123333333333333333331111113333333332233333332222222322222221111111133111111122222221111111111111133312133333332222222113333331111122222222222222222222233333321222222223222222222222222222223311111111233333331111113311111111111111333322223111111111111111111112111222222222222222222222133222222222221133223211111111222233131123333322222211311213232233222222113111111111111111113333322211111111111323333211111111111123211311112212122223332122221111111311111111111333331111111133332222222111133311112221313322223111222222223321111222221312312122213131311';
+  const EGLL_GMC_STANDS = Object.fromEntries('209:1,210:1,211:1,212:1,213:1,216:1,217:1,218:2,219:1,220:1,221:2,223:2,224:2,225:2,226:2,231:1,232:1,233:1,235:1,236:1,237:1,238:1,239:1,241:1,242:1,243:1,244:1,246:1,247:1,248:1,249:1,251:1,252:1,253:1,254:1,255:1,256:1,257:1,258:1,301:2,303:2,305:2,307:2,309:2,311:2,313:2,316:2,317:2,318:2,319:2,320:2,321:2,322:2,323:2,325:2,326:1,327:2,328:1,329:2,330:1,331:2,332:1,334:1,335:1,336:1,340:2,342:2,351:1,353:1,355:1,357:1,363:2,364:2,365:2,401:2,402:2,403:2,405:2,406:2,407:2,408:2,409:2,410:2,411:2,412:2,414:2,415:2,416:2,417:2,419:2,420:2,421:2,422:2,423:2,424:2,425:2,429:2,430:2,431:2,432:2,440:2,441:2,449:2,450:2,451:2,452:2,453:2,454:2,455:2,456:2,457:2,458:2,461:2,501:3,502:3,503:3,505:3,506:3,507:3,508:3,509:3,511:3,512:3,513:3,514:3,515:3,516:3,517:3,518:3,519:3,520:3,521:3,522:3,523:3,524:1,525:1,526:3,527:3,531:3,532:3,533:3,534:3,535:3,536:3,537:3,538:3,539:3,541:3,542:3,543:3,544:3,545:3,546:3,547:3,548:3,551:3,552:3,553:3,554:3,555:3,556:3,557:3,558:3,561:3,562:3,563:3,564:3,565:3,566:3,567:3,568:3,572:3,573:3,575:3,576:3,581:3,582:3,583:3,590:2,591:2,592:2,594:2,595:2,596:2,601:2,602:2,603:2,604:2,605:2,606:2,607:2,608:2,609:2,614:2,615:2,616:2,701:1,702:1,545L:3,545R:3,546L:3,546R:3,547L:3,547R:3,548L:3,548R:3,544L:3,544R:3,457L:2,457R:2,410L:2,410R:2,303L:2,303R:2,305L:2,305R:2,340L:2,340R:2,357L:1,357R:1,237L:1,237R:1,209L:1,209R:1,210L:1,210R:1,243L:1,243R:1,212L:1,212R:1,246L:1,213L:1,246R:1,213R:1,247L:1,247R:1,218L:1,218R:2,253L:1,221L:2,253R:1,221R:2,254L:1,254R:1,255L:1,255R:1,233L:1,233R:1,258L:1,258R:1'.split(',').map((x) => x.split(':')));
+  let egllGmcIdx = null;
+  function egllEdgeArea(p) {
+    // on (or right at) a stand: the stand's own area — the nearest edge can lie across an area boundary (stand 596)
+    if (AP && AP.stands) {
+      let bs = null, bd = 45;
+      for (const [k, s] of Object.entries(AP.stands)) { const d = Math.hypot(s.p[0] - p[0], s.p[1] - p[1]); if (d < bd && EGLL_GMC_STANDS[k]) { bd = d; bs = k; } }
+      if (bs) return ({ 1: EGLL_GMC.G1, 2: EGLL_GMC.G2, 3: EGLL_GMC.G3 })[EGLL_GMC_STANDS[bs]];
+    }
+    if (!AP || !AP.edges || AP.edges.length !== EGLL_GMC_EDGES.length) return null;
+    if (!egllGmcIdx || egllGmcIdx.ap !== AP) {
+      const cell = 250, g = new Map();
+      AP.edges.forEach((e, i) => {
+        const a = AP.nodes[e.a], b = AP.nodes[e.b];
+        for (let cx = Math.floor(Math.min(a[0], b[0]) / cell) - 1; cx <= Math.floor(Math.max(a[0], b[0]) / cell) + 1; cx++)
+          for (let cy = Math.floor(Math.min(a[1], b[1]) / cell) - 1; cy <= Math.floor(Math.max(a[1], b[1]) / cell) + 1; cy++) {
+            const k = cx + ',' + cy; if (!g.has(k)) g.set(k, []); g.get(k).push(i);
+          }
+      });
+      egllGmcIdx = { ap: AP, cell, g };
+    }
+    const { cell, g } = egllGmcIdx, list = g.get(Math.floor(p[0] / cell) + ',' + Math.floor(p[1] / cell)) || [];
+    let best = null, bd = Infinity;
+    list.forEach((i) => {
+      const e = AP.edges[i], a = AP.nodes[e.a], b = AP.nodes[e.b], dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1;
+      const k = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2));
+      const d = Math.hypot(p[0] - a[0] - k * dx, p[1] - a[1] - k * dy);
+      if (d < bd && EGLL_GMC_EDGES[i] !== '0') { bd = d; best = i; }
+    });
+    if (best === null || bd > 400) return null;
+    return ({ 1: EGLL_GMC.G1, 2: EGLL_GMC.G2, 3: EGLL_GMC.G3 })[EGLL_GMC_EDGES[best]];
+  }
+  function egllSector(p, hint) {   // the GMC channel for a point
     if (!p) return hint || EGLL_GMC.G2;
+    const byMap = egllEdgeArea(p);
+    if (byMap) return byMap;
     const x = p[0], y = p[1];
     if (y < -560) return EGLL_GMC.G2;                                     // south of 27L: Terminal 4, cargo
     if (y > 760) return EGLL_GMC.G1;                                      // north of 27R
@@ -6329,7 +6510,7 @@ ATC (Final): "easyJet four five Bravo Kilo, turn left heading two three zero, de
       const cur = lastName(k - 1), nxt = AP.edges[E[k]].name;
       if (nxt && cur && nxt !== cur) return nxt;
       const nd = Nn[k - 1];
-      const o = adj[nd].map((j) => AP.edges[j]).find((e, j2) => e.name && e.name !== cur && adj[nd][j2] !== E[k] && adj[nd][j2] !== E[k - 1] && e.len > 25);
+      const o = adj[nd].map((j) => AP.edges[j]).find((e, j2) => e.name && e.name !== cur && adj[nd][j2] !== E[k] && adj[nd][j2] !== E[k - 1] && e.len > 8);
       return o ? o.name : null;
     };
     let k = -1, d = 0;
@@ -6554,7 +6735,7 @@ London Control: "identified", ONE climb (flight level one seven zero; higher at 
 ARRIVALS
 London Control: the STAR to the holding stack — BNN (Bovingdon, north-west: NUGRA 2H, HON 2H, FITBO 2H), LAM (Lambourne, north-east: BARMI 1H, LOGAN 2H), OCK (Ockham, south-west: OTMET 1H, ROXOG 1H, HAZEL 1H, SIRIC 1H), BIG (Biggin, south-east: ALESO 1H, TANET 1Z): "<STAR> arrival, descend flight level eight zero, expect vectors ILS runway X". Near the stack: "contact Heathrow Director <119.730 for BNN/LAM, 134.980 for OCK/BIG>". MORNING PEAK (06:00-10:00 local): many arrivals hold at their stack first — London Control: "hold at Lambourne, flight level eight zero, expect onward clearance at zero seven four two" (published holds: BNN inbound 115 right-hand, LAM inbound 262 left-hand, OCK inbound 327 right-hand, BIG inbound 301 right-hand; 1-minute legs, max 220 kt, lowest FL70). The transfer to Heathrow Director comes when the delay is over (you will be told); Director then takes it off the stack with a heading ("leave Lambourne heading two five zero, descend ...").
 Heathrow Director (intermediate, INT N/S): "identified", leave the stack on a vector (no holding unless told), descent with a RANGE FROM TOUCHDOWN — continuous descent ("two eight track miles from touchdown, descend altitude five thousand feet"), "speed two two zero knots" from the stack to base. The transfer to the final director: "contact Heathrow Director, callsign only, one two zero decimal four zero zero", aircraft descending to 4000 ft.
-Final director (FIN, also "Heathrow Director"): base / closing heading at 180 kt — "turn left heading two eight zero, descend altitude three thousand feet, cleared ILS approach runway 27L, speed one eight zero knots" (closing angle 20-40 degrees, never parallel; "vectors ILS" said once). WESTERLY: no descent below 4000 ft until within 13 NM from touchdown (London City departures). Then "speed one six zero knots until four DME, contact Heathrow Tower <118.705 north / 118.505 south>". Few, decisive vectors; one heading per leg; no "tweak" headings.
+Final director (FIN, also "Heathrow Director"): base / closing heading at 180 kt — "turn left heading two eight zero, descend altitude three thousand feet, cleared ILS approach runway 27L, speed one eight zero knots" (closing angle 20-40 degrees, never parallel; "vectors ILS" said once). Exception, westerly from LAM (the S-turn): heading two seven zero from the stack, a left turn onto a downwind of about one one five that closes in, then "turn right heading one eight zero, cleared ILS approach runway 27R/27L" — that base heading itself carries the ILS clearance, no separate intercept heading. WESTERLY: no descent below 4000 ft until within 13 NM from touchdown (London City departures). Then "speed one six zero knots until four DME, contact Heathrow Tower <118.705 north / 118.505 south>". Few, decisive vectors; one heading per leg; no "tweak" headings.
 Tower: first contact far out → "continue approach, number one" (or "number two, traffic a heavy 4 miles ahead"); a first contact already inside ~8 NM and established gets the landing clearance in that same reply (never "continue approach" and the landing clearance seconds later); landing clearance close in: "runway 27L, surface wind ..., cleared to land" (UK: "runway X, cleared to land" with the wind). After landing: "vacate when able, contact Heathrow Ground <GMC of the vacating area>" (the script gives it). Ground gives the stand and the route: "taxi to stand 512 via …".
 TRANSFER CODES (handoff_to): DEL Delivery; GND Heathrow Ground (all three GMC; the script picks the channel); TWR Tower; DEP = London Control departure sector, and for ARRIVALS the intermediate Heathrow Director (INT N/S); APP = the final director FIN 120.400 only; ACC London Control (en-route and the TC arrival sectors). One transmission never holds more than one "contact ...".
 NIGHT (23:00-06:00 local): few movements; the night runway by the alternation programme; radar vectors as by day.
@@ -6700,9 +6881,12 @@ ATC (FIN): "Shamrock one Charlie Delta, turn right heading two four zero, descen
     EGLL: {
       icao: 'EGLL', iata: 'LHR', short: 'Heathrow', full: 'London Heathrow', city: 'London', tz: 'Europe/London', approachName: 'Heathrow Director',
       minVecFt: 3000, fafNm: 9.0, joinAlts: [4000, 3000], descLadder: [7000, 5000, 4000, 3000], initialClimbFt: 6000, starAltFt: 8000,
+      // London Control: the en-route sector first (STAR, ~FL150), the stack sector from ~FL200 / 55 NM before the stack (v1.7.11)
+      accEnroute: (t) => { const i = nearestIaf(t); return i === 'BNN' || (i === 'LAM' && (t.lat ?? 0) > 52.8) ? EGLL_ACC_ENR.N : EGLL_ACC_ENR.S; },
+      accEnrAltFt: 15000, accEnrHandFt: 20000, accEnrHandNm: 55,
       // departure holding points: the full-length ones, plus those that count as full length for wake (IVAO UK / NATS)
       keepHoldSuffix: true, keepLoops: true, taxiFewerTurns: true, surfaceWind: true, windEveryTakeoff: true, xingAtHold: true, depHolds: { '27L': ['N1', 'N2E', 'S1', 'N3', 'S3'], '27R': ['A1', 'A2', 'A3', 'A4'], '09L': ['A13'], '09R': ['N11', 'S11', 'N10'] },
-      box: [51.62, 51.35, -0.80, -0.10], strictRouteIaf: true, skipNearNm: 3, dwKeepDeg: 12, dwFromSide: true, baseAsIntercept: true, sameLegKeepDeg: 17, taxiMinSegM: 40, taxiKeepLeadIn: true,
+      box: [51.62, 51.35, -0.80, -0.10], strictRouteIaf: true, skipNearNm: 3, dwKeepDeg: 12, dwFromSide: true, baseAsIntercept: true, dwConverge: (rwy, r) => (/^27/.test(rwy) && r.iaf === 'LAM' && r.tag === 'downwind' ? 25 : 0), sameLegKeepDeg: 17, taxiMinSegM: 40, taxiKeepLeadIn: true,
       twrHandoffNm: 11, speedPlan: egllSpeedPlan, callsignOnly: true, estSpeed: 'speed one six zero knots until four D M E',
       extraWords: ['Heathrow', 'Director', 'London Control', 'Speedbird', 'Shamrock', 'Bovingdon', 'Lambourne', 'Ockham', 'Biggin', 'Compton', 'Brookmans Park', 'Detling', 'UMLAT', 'ULTIB', 'MAXIT', 'MODMI', 'GOGSI', 'GASGU'],
       data: EGLL_DATA,
@@ -6780,6 +6964,8 @@ ATC (FIN): "Shamrock one Charlie Delta, turn right heading two four zero, descen
       groundFreqForRunway: egllGroundForRunway,
       towerFreqFor: (r) => (EGLL_NORTH_RWY(r) ? '118.705' : '118.505'),
       groundFreqForStand: (t) => egllSector(t && t.p, egllHint()),
+      groundFreqAt: (p) => egllSector(p, egllHint()),
+      codeEOnly: '..................................E............................................................................EEEEEEE..E.EEEEEEEEEEEE...EE..........................................................EEE.....E............................................................EEEEEEEEEEEEE.EEEE...................................................................EEEEEEEEE.EE.EEEEE........EEE........EE............................E....EEEEEEE..........EE.EEEEEE...E.EE.........E.................E........EE.EEE.....EEEEEE........EE......EE..EEEEEEE.EEE.....................EEEE.............EEEEEEEEEEEE....................................E.................................EE.E.EEE...........................E...............EEEEEEEEE......EEEEEEEEEEEEEEEE..................................E.......E.........EE..........E.....EEEEE.....E......EE.....E.E......EE.............EEEEE........EE.EE....E...........EEEEE.E..................EEEEEEEEE.EEEE.........EEE....E..EE...E.EE....EEE.........E.EE.............E..........................................................................................EEEEEEEE..E.EEEEEEEE.EEE...........EE.......E..EEEEEEEEEE...............EEE....EEE.EE........EEEE..........................E.EE....................E...................E....EE..................EEE...........................E......EEE..............EE.E....................EEE..........EE..........EE.E.EEEEE...............................E.......E..E...EEEEEEE...E.....EEEE.................................E..........E.E..................................EEEEE...E........EEEE...EEE....E.............................E.................EEEEEEEEEEEE...E....E............EE....E.....E..........E.....EEE...........................E.E.E.E.................E.E.........E...........E...EEEE....E.........E...............EEE........EEEE.......EE.......EEE...EEEE................E..EEE......E.....EE...EE.E....',
       groundFreqNow: egllGroundFreqNow,
       groundEvents: egllGroundEvents,
       onTransmit: (text) => {
@@ -6825,7 +7011,7 @@ ATC (FIN): "Shamrock one Charlie Delta, turn right heading two four zero, descen
     PK = P;
     if (changed) setTimeout(() => { try { renderFreqs(true); } catch (e) { /* UI not built yet */ } }, 0);
     if (changed) {
-      skyObs.length = 0; edgeCrossCache = null; simWind = null;
+      skyObs.length = 0; edgeCrossCache = null; simWind = null; sfcWind = null;
       Object.assign(rwyState, { source: '—', dep: [], arr: [], lastFetch: 0, atis: null, atisAt: 0, metarWind: null, qnh: null });
       if (ctl) { ctl.dayRoute = null; ctl.dayLeg = null; ctl.star = ctl.arrival ? null : ctl.star; }
       if (!P.DEP_RUNWAYS.includes(settings.depRwy)) settings.depRwy = P.DEP_RUNWAYS[0];
@@ -6889,7 +7075,7 @@ ATC (FIN): "Shamrock one Charlie Delta, turn right heading two four zero, descen
       return out;
     },
     // internals for offline testing
-    _test: { routeWeights, peakHour, readTelemetry, get dogLegRoute() { return dogLegRoute; }, routePlanClassic, noteCrossing, toolTaxiRoute, twName, routeTokens, readbackFreq, icaoCallsign, bestTaxi, finalizeText, parallelOps, arrivalFreq, pickDepRunway, applyRunways, edgeCrossesRunway, bestTaxi, taxiBias, verticalStatus, pilotNeedsAnswer, postSdp, gaVariant, startGa, gaMarkTurned, gaAdvice, get GA_PROC() { return GA_PROC; }, get AP() { return AP; }, usePack, get PK() { return PK; }, PACKS, sayAlt, sayRwy, sayFreq, sayTaxiway, spokenCallsign, onPilotTransmission, controllerTick, computeDepartureTaxi, situationReport, advice, validateDecision, applyDecision, handleDecision, speakable, finalizeText, decideInstructions, toolPlanIfr, toolTaxiRoute, toolPlanDiversion, setStatus,
+    _test: { freqTable, get egllGate() { return typeof egllGate === 'function' ? egllGate : null; }, taxiLeadM, levelLeadFt, approachingHold, freqHeardAs, emit, routeWeights, peakHour, readTelemetry, get dogLegRoute() { return dogLegRoute; }, routePlanClassic, noteCrossing, toolTaxiRoute, twName, routeTokens, readbackFreq, icaoCallsign, bestTaxi, finalizeText, parallelOps, arrivalFreq, pickDepRunway, applyRunways, edgeCrossesRunway, bestTaxi, taxiBias, verticalStatus, pilotNeedsAnswer, postSdp, gaVariant, startGa, gaMarkTurned, gaAdvice, get GA_PROC() { return GA_PROC; }, get AP() { return AP; }, usePack, get PK() { return PK; }, PACKS, sayAlt, sayRwy, sayFreq, sayTaxiway, spokenCallsign, onPilotTransmission, controllerTick, computeDepartureTaxi, situationReport, advice, validateDecision, applyDecision, handleDecision, speakable, finalizeText, decideInstructions, toolPlanIfr, toolTaxiRoute, toolPlanDiversion, setStatus,
       taxiRouteTo, departureTaxiPhrase, standTaxiPhrase, pushFacing, standardPush, groundFreqForRunway, groundFreqForStand, approachFreq, uname, state, voice, settings, rwyState, chooseRunways, pickDepRunway, windOk, com, unitForFreq, sidFor, assignStand, findAirport, vectorPlan, destinationFrom, atisText, get ctl() { return ctl; }, resetController, process, pump, handleServerEvent, sayProc, sayWind, pickStar, pollOpenSky, liveRunwaysFromTraffic, newCast, voiceFor, speakerUnit, maybeRecast, refreshRunways, pollBas, parseBasPlan, basNow, mirrorsAtc, transcriptionPrompt, loadSettings, pttDown, pttUp, connectVoice, disconnectVoice, setVoiceStatus, routePlan, transitionGuide, nightTransitionFor, gsAltFt, joinAltFor, rwyFrame, towerFreqFor, finalizeText, isNight, get voiceCast() { return voiceCast; }, transcriptionPrompt, autoPack, groundFreqNow, depFreqFor, accFreqForSid, iafOf, nearestIaf, gndName, startGa, gaVariant, parallelOps, get UNITS() { return UNITS; }, get DAY_ROUTES() { return DAY_ROUTES; }, lfpgOnApron: (p) => (typeof lfpgOnApron === "function" ? lfpgOnApron(p) : null), com, radioGate, landClrNm, get voiceObj() { return voice; }, pilotReadback, approachingHold, nextClimb, lfpgParseAtis, get egllParseAtis() { return typeof egllParseAtis === 'function' ? egllParseAtis : null; }, get egllGate() { return typeof egllGate === 'function' ? egllGate : null; }, get egllSector() { return typeof egllSector === 'function' ? egllSector : null; }, get egllCfgRunways() { return typeof egllCfgRunways === 'function' ? egllCfgRunways : null; }, get egllWestArr() { return typeof egllWestArr === 'function' ? egllWestArr : null; }, computeDepartureTaxi, toolPlanIfr, chanOf, onStarToIaf, cutTokens, currentCut, lfpgApronGate, lfpgNearGate, finalizeText, afterSpeak, stopAtis, speak },
   };
 
