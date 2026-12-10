@@ -32,7 +32,7 @@ If you're having any trouble or ATC is not behaving like it should, press copy l
 
 # Current support
 
-VectorAI currently supports EHAM (AMS), LFPG (CDG) and EGLL (LHR) with full coverage. I am working on EDDF (FRA) for the next major update. Current version is V1 (script version 1.7.19).
+VectorAI currently supports EHAM (AMS), LFPG (CDG) and EGLL (LHR) with full coverage. I am working on EDDF (FRA) for the next major update. Current version is V1 (script version 1.7.21).
 
 
 Check out the pilot guide for instructions on all three airports: [VectorAI Pilot Guide for EHAM, LFPG & EGLL.pdf](VectorAI%20Pilot%20Guide%20for%20EHAM%2C%20LFPG%20%26%20EGLL.pdf)
@@ -44,9 +44,10 @@ The PDF is also in the files list of this repository.
 # User Interface
 <img width="1920" height="1080" alt="Screenshot 2026-11-22 at 13 32 23" src="https://github.com/user-attachments/assets/5406aa36-c02a-4aac-9eeb-b800815b2bf2" />
 
-The UI looks like this, you toggle it with B, but everything obviously still works when the UI is not visible.
+The UI looks like this. It is hidden when GeoFS loads: press B to show or hide it. Everything still works when the UI is not visible.
 The push to talk button is currently set to a random key on the keyboard, and a joystick button, you can easily delete these and bind your own.
 The Freq tab shows all frequencies for the selected airport, but ATC will always tell you the frequency when asking you to switch.
+In the UI you will also see all your own RAW data, like your heading, ground speed, airspeed, altitude etc. The controller has acces to these, plus your selected values in the AP panel. This means they will know when you for example start an unauthorized turn.
 
 
 # Disclaimer
