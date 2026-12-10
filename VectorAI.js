@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VectorAI
 // @namespace    https://github.com/frietjesbeer
-// @version      1.7.19
+// @version      1.7.23
 // @description  AI air traffic control for GeoFS: a reasoning AI controller with full situational awareness, backed by computed routes, vectors, SIDs, frequencies and a safety checker.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -24,7 +24,7 @@
   // Real page window (GeoFS lives here). With @grant, `window` is Tampermonkey's sandbox.
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-  const VERSION = '1.7.19';
+  const VERSION = '1.7.23';
   const LS_KEY = 'aiAtc.settings.v1';
   const TICK_MS = 500;
   const LOG_MAX = 300;
@@ -746,9 +746,16 @@
     const onGround = !!ac.groundContact;
 
     const wind = readWind(g, av);
+    // the autopilot's selected values (user, v1.7.23) — like Mode S EHS, which shows real controllers the selected
+    // heading and level. Autopilot Pro drives the native GeoFS autopilot, so these are the same values.
+    let sel = null;
+    try {
+      const apo = g && g.autopilot, apv = apo && apo.values;
+      if (apv) sel = { on: !!apo.on, hdg: num(apv.heading), alt: num(apv.altitude), spd: num(apv.speed) };
+    } catch (e) { sel = null; }
 
     return {
-      lat, lon, altFt, aglFt, hdg, kias, gs, vs, track, reversing, jumpNm,
+      lat, lon, altFt, aglFt, hdg, kias, gs, vs, track, reversing, jumpNm, sel,
       onGround, gearDown, gearTarget, gearPosition, flaps, engineOn, wind,
       p: AP ? AP.xy(lat, lon) : null,
       raw: {
@@ -1914,7 +1921,8 @@
     // the ILS clearance comes inside ~16-20 NM; further out the same heading is just a vector
     const out = (phase, h) => Object.assign({ phase: phase === 'intercept' && (f.A > 20 || (f.A > 16 && ax > 2)) ? 'vector' : phase, hdg: norm360(Math.round(h / 5) * 5) }, geo);
     const toward = (deg) => norm360(f.course + side * deg);
-    if (ax < 0.6 && f.A > 2 && angleDiff(t.hdg ?? f.course, f.course) < 15) return out('established', f.course);
+    // BAW439M: just after a go-around, still lined up near the runway is not "established" (it got "cleared ILS" at 3000 ft over the field)
+    if (ax < 0.6 && f.A > (ctl.ga && !ctl.ga.done ? 8 : 2) && angleDiff(t.hdg ?? f.course, f.course) < 15) return out('established', f.course);
     // any leg that closes in on the final near enough: intercept now (a turn takes ~1-2 NM)
     if (k < n - 1 && f.A > 9 && ax <= 2.6 && angleDiff(t.hdg ?? f.course, f.course) < 100 && angleDiff(brgXY(t.p, P[k]), f.course) > 30) return out('intercept', toward(30));
     // too close in to join properly (would end up above the glide path): leave the route, position for a proper final
@@ -1977,7 +1985,17 @@
         if (Math.abs(dX) < 2.8) dX = Math.sign(b0.x) * 2.8;               // room for the turn back
         // a leaning downwind (LAM S-turn) has no downwind end point of its own: from the turn back straight on to the base
         const leanDw = PK.dwConverge && PK.dwConverge(rwy, r);
-        Q = Q.slice(0, Math.max(0, dw - o)).concat(leanDw ? [at(want, 0)] : [at(dA, dX), at(want, 0)]);
+        // BAW439M (v1.7.20): the base came where the room ran out — 5 NM out, too high, go-around. Now the S-turn is laid
+        // out like the chart and the FR24 tracks: the turn back where a ~25° leaning downwind (after a U-turn that drifts
+        // ~2 turn radii towards the final) just reaches a base point ~3.3 NM beside the final, square to the joining point
+        if (leanDw) {
+          const pre = Q.slice(0, Math.max(0, dw - o)), preF = fr.slice(0, Math.max(0, dw - o));
+          let iT = 0; preF.forEach((q, i) => { if (q.A < preF[iT].A) iT = i; });
+          const Tx = preF.length ? preF[iT].x : dX, sx = Math.sign(Tx || dX || 1);
+          const xAfter = Math.abs(Tx) - 2 * 1.8, xBm = 3.3, bpA = want + 2;
+          const aT = Math.max(7, bpA - Math.max(2, xAfter - xBm) / Math.tan(toRad(leanDw)));
+          Q = pre.slice(0, iT).concat([at(aT, Tx), at(bpA, sx * xBm), at(bpA, 0)]);
+        } else Q = Q.slice(0, Math.max(0, dw - o)).concat([at(dA, dX), at(want, 0)]);
         A = want;
       } else {
         // coming in from the side: a recorded corner right next to the final is not a leg of its own
@@ -2052,7 +2070,8 @@
     const hdgNow = t.hdg ?? f.course;
     // far out on the final already: line up with it, the ILS clearance comes inside the clearance range
     if (f.A > farNm && ax <= 2.5 && angleDiff(hdgNow, f.course) <= 60) return out('vector', toward(ax > 1 ? 15 : ax > 0.4 ? 5 : 0));
-    if (ax < 0.6 && f.A > 2 && angleDiff(hdgNow, f.course) < 15) return out('established', f.course);
+    // BAW439M: just after a go-around, still lined up near the runway is not "established" (it got "cleared ILS" at 3000 ft over the field)
+    if (ax < 0.6 && f.A > (ctl.ga && !ctl.ga.done ? 8 : 2) && angleDiff(hdgNow, f.course) < 15) return out('established', f.course);
     // any leg that closes in on the final near enough: intercept now (a turn takes ~1-2 NM)
     if (k < n - 1 && f.A > 9 && ax <= 2.6 && angleDiff(hdgNow, f.course) < 100 && angleDiff(brgXY(t.p, P[k]), f.course) > 30) return out('intercept', toward(30));
     // too close in to join properly (would end up above the glide path): leave the route, position for a proper final
@@ -2076,6 +2095,8 @@
       }
       if (wid) ctl.widenKey = null;
     }
+    // LAM S-turn: the last leg is the base, square to the final — that heading carries the ILS clearance
+    if (k === n - 1 && R.conv && f.A > 6) { ctl.baseKey = geo.legKey; ctl.baseSide = side; ctl.baseHdg = mag5(wca(toward(90))); return out('intercept', ctl.baseHdg); }
     if (k === n - 1) {
       // Last leg: join the final. The intercept heading (20-40° to the final course) is given while there is still room
       // to turn onto it and fly it for about a mile before the localizer — from the downwind or the base in ONE turn.
@@ -2118,7 +2139,7 @@
         // EGLL LAM S-turn (user, ETD67): the downwind closes in on the final — ~115 for 27L/R, not 090 — then a base of
         // 180 with the ILS clearance (R.conv = degrees the downwind leans in towards the final)
         let dwH = norm360(f.course + 180);
-        if (R.conv) {
+        if (R.conv && R.baseLeg) {
           // how far it leans in (10-30°, ideally ~25°): so that it has closed in to the room for the base about when the
           // localizer would be met at the wanted distance; while still turning back, from where that turn will end
           const gsC = Math.max(140, Math.min(320, t.gs ?? 220)), rC = (gsC * 0.5144) ** 2 / (9.81 * Math.tan(toRad(25))) / NMM;
@@ -2178,6 +2199,12 @@
     {
       const a = ctl.legFrom || t.p, bq = P[k], dl = Math.hypot(bq[0] - a[0], bq[1] - a[1]) || 1, ux = (bq[0] - a[0]) / dl, uy = (bq[1] - a[1]) / dl;
       geo.xteNm = ((t.p[0] - a[0]) * uy - (t.p[1] - a[1]) * ux) / NMM;         // > 0: right of the leg
+    }
+    // LAM S-turn, the leaning downwind: 100-120 (ideally ~115), never steeper — from the turn back it is a heading to fly, not a
+    // bearing to the base point (taken early in the turn, that was 145-160)
+    if (R.conv && k === n - 2) {
+      const lean = Math.max(15, Math.min(25, angleDiff(brgXY(t.p, P[k]), norm360(f.course + 180))));
+      return out('vector', wca(toward(180 - lean)));
     }
     return out('vector', wca(brgXY(t.p, P[k])));
   }
@@ -2410,7 +2437,8 @@
     // on the localizer / about to join it
     // long straight-in: line up with the final first, the ILS clearance comes inside ~20 NM
     if (A > 20 && ax <= 2.5 && angleDiff(hdg, course) <= 60) return out('vector', toward(ax > 1 ? 15 : ax > 0.4 ? 5 : 0));
-    if (ax < 0.6 && A > 2 && angleDiff(hdg, course) < 15) return out('established', course);
+    // BAW439M: just after a go-around, still lined up near the runway is not "established" (it got "cleared ILS" at 3000 ft over the field)
+    if (ax < 0.6 && A > (ctl.ga && !ctl.ga.done ? 8 : 2) && angleDiff(hdg, course) < 15) return out('established', course);
     if (A > 6 && ax <= 2.5 && angleDiff(hdg, course) <= 100) return out('intercept', toward(ax > 1.5 ? 30 : ax > 0.7 ? 20 : 10));
 
     // in front of the field, beyond the base-turn distance: base / join the final
@@ -2446,6 +2474,19 @@
   }
 
   // ---- Situation awareness ---------------------------------------------------
+  // the autopilot is on and has the assigned heading selected (spoken heading; GeoFS has no variation, so either fits)
+  function selHdgOk(t) {
+    const sl = t && t.sel;
+    if (!sl || !sl.on || sl.hdg === null || ctl.vecHdg === null || ctl.vecHdg === undefined) return false;
+    return angleDiff(sl.hdg, norm360(ctl.vecHdg - MAG_VAR)) < 6 || angleDiff(sl.hdg, ctl.vecHdg) < 6;
+  }
+  // the autopilot is on and has a level selected that is not the cleared one (300 ft or more off)
+  function selAltOff(t) {
+    const sl = t && t.sel;
+    if (!sl || !sl.on || sl.alt === null || sl.alt <= 0 || !ctl.clearedAlt || ctl.onGs || ctl.approachCleared || ctl.ga) return null;   // on the approach the missed-approach altitude is set
+    return Math.abs(sl.alt - ctl.clearedAlt) >= 300 ? sl.alt : null;
+  }
+
   function turnRate() {
     const h = ctl.hdgHist;
     if (h.length < 2) return 0;
@@ -2523,6 +2564,7 @@
         L.push(`AIRCRAFT NOW: on the ground, ${whereOnGround(t)}, ground speed ${r(t.gs)} kt, heading ${r(norm360((t.hdg ?? 0) - MAG_VAR))}, phase "${PHASE_LABEL[state.phase]}"${state.hasFlown ? ' (has landed)' : ''}.`);
       } else {
         L.push(`AIRCRAFT NOW: airborne, ${fmtAlt(t.altFt)} (${r(t.altFt)} ft, ${trend}), IAS ${r(t.kias)} kt, heading ${String(r(norm360((t.hdg ?? 0) - MAG_VAR))).padStart(3, '0')}${turning}, ${pos}, gear ${t.gearDown ? 'down' : 'up'}, phase "${PHASE_LABEL[state.phase]}".`);
+        if (t.sel && t.sel.on) L.push(`MODE S SELECTED (autopilot on): heading ${t.sel.hdg !== null ? String(Math.round(norm360(t.sel.hdg))).padStart(3, '0') : '?'}, level ${t.sel.alt ? fmtAlt(t.sel.alt) : '?'}, speed ${t.sel.spd !== null ? Math.round(t.sel.spd) + ' kt' : '?'}. A selected heading/level equal to the clearance means the pilot complies — a slow turn or climb is the autopilot, not a deviation.`);
         if (ctl.arrival) {
           const v = vectorPlan(t);
           if (v && !ctl.transition) L.push(`APPROACH GEOMETRY runway ${settings.arrRwy}: ${(-v.alongNm).toFixed(1)} NM before the threshold, ${Math.abs(v.crossNm).toFixed(1)} NM ${v.crossNm > 0 ? 'left' : 'right'} of the extended centreline (final course ${String(Math.round(norm360(v.course - MAG_VAR))).padStart(3, '0')}), vectoring phase "${v.phase}", advised heading ${String(Math.round(norm360(v.hdg - MAG_VAR) / 5) * 5 || 360).padStart(3, '0')}${v.route ? `, vector route ${v.route.id}${v.route.tag ? ' (' + v.route.tag + ')' : ''}, about ${Math.round(v.remainingNm)} track miles to go, join the final ${v.route.joinA.toFixed(1)} NM out at ${v.route.joinAlt} ft` : ''}.`);
@@ -2667,7 +2709,7 @@
         }
         if (ctl.approachCleared && PK.twrHandoffNm) {
           const vv = vectorPlan(t), dd = distToThrNm(t, settings.arrRwy);
-          if ((vv && vv.phase === 'established' && dd <= PK.twrHandoffNm) || dd <= 7) A.push(`Established on the localizer, ${dd.toFixed(0)} NM out: "${PK.estSpeed ? PK.estSpeed + ', ' : ''}contact ${UNITS.TWR.name} ${sayFreq(UNITS.TWR.freq)}" (handoff_to TWR).`);
+          if (vv && vv.phase === 'established' && dd <= PK.twrHandoffNm) A.push(`Established on the localizer, ${dd.toFixed(0)} NM out: "${PK.estSpeed ? PK.estSpeed + ', ' : ''}contact ${UNITS.TWR.name} ${sayFreq(UNITS.TWR.freq)}" (handoff_to TWR).`);
           else A.push(`Cleared for the ILS but ${vv && vv.phase === 'established' ? `still ${dd.toFixed(0)} NM out` : 'NOT yet established on the localizer'}: no transfer yet — Tower gets the aircraft once established and inside ~${PK.twrHandoffNm} NM. Stay silent on readbacks; answer questions.`);
         } else if (ctl.approachCleared) A.push(`Once established on the localizer: "contact ${UNITS.TWR.name} ${sayFreq(UNITS.TWR.freq)}" (handoff_to TWR). ILS ${settings.arrRwy}: ${ILS[settings.arrRwy] ? ILS[settings.arrRwy].join(' ') : '—'}; 160 kt until 4 NM.`);
       }
@@ -2967,10 +3009,29 @@
     }
     if (PK.twrHandoffNm && s.handoff_to === 'TWR' && ctl.unit === 'APP' && arrival && t && !t.onGround && !ctl.ga) {
       const vv = vectorPlan(t), dd = distToThrNm(t, settings.arrRwy);
-      if (!(vv && vv.phase === 'established') && dd > 6) errs.push('not established on the localizer yet — transfer to Tower once established');
+      if (!(vv && vv.phase === 'established') && dd > 2) errs.push('not established on the localizer yet — transfer to Tower once established (BAW439M: sent to Tower while still turning in, 6 NM out)');
       else if (dd > PK.twrHandoffNm + 3) errs.push(`still ${dd.toFixed(0)} NM out — transfer to Tower inside ~${PK.twrHandoffNm} NM`);
     }
     if (s.approach_cleared && t && t.onGround) errs.push('aircraft is on the ground');
+    // BAW439M (v1.7.20): the base with the ILS clearance went out as a plain heading, then two more headings followed
+    // within a minute ("185", "240", "230") — the pilot no longer knew what was meant
+    if (num(s.heading) !== null && ctl.unit === 'APP' && arrival && t && !t.onGround && !ctl.ga && !s.go_around_acknowledged && !ctl.approachCleared) {
+      const vv = vectorPlan(t), hT = norm360(num(s.heading) + MAG_VAR);
+      if (vv && vv.phase === 'intercept' && !s.approach_cleared && angleDiff(hT, vv.hdg) < 15) errs.push(`this heading is the intercept: give it WITH "cleared ILS approach runway ${sayRwy(settings.arrRwy)}" (approach_cleared)`);
+      if (!(trigger && trigger.type === 'pilot') && ctl.vecHdg !== null && ctl.vecHdg !== undefined && Date.now() - (ctl.vecAt || 0) < 60000 &&
+          vv && angleDiff(vv.hdg, ctl.vecHdg) < 15 && angleDiff(hT, ctl.vecHdg) >= 10) errs.push('the heading you gave less than a minute ago still stands — no new heading now; let the aircraft fly it');
+    }
+    // CAL81 (v1.7.22): "turn left heading 115 immediately" while the aircraft was already turning — slowly, its autopilot
+    // banked too little. A heading repeated to an aircraft that is turning towards it is not needed.
+    if (num(s.heading) !== null && !(trigger && trigger.type === 'pilot') && t && !t.onGround && ctl.vecHdg !== null && ctl.vecHdg !== undefined) {
+      const hT2 = norm360(num(s.heading) + MAG_VAR), dv = ((ctl.vecHdg - (t.hdg ?? 0) + 540) % 360) - 180, tr2 = turnRate();
+      if (angleDiff(hT2, ctl.vecHdg) < 6 && selHdgOk(t))
+        errs.push(`the aircraft has heading ${String(Math.round(norm360(ctl.vecHdg - MAG_VAR))).padStart(3, '0')} selected (Mode S) — it is complying; no repeat, no "immediately"`);
+      else if (angleDiff(hT2, ctl.vecHdg) < 6 && Math.abs(dv) > 5 && Math.sign(tr2) === Math.sign(dv) && Math.abs(tr2) > 0.3)
+        errs.push(`the aircraft IS turning towards heading ${String(Math.round(norm360(ctl.vecHdg - MAG_VAR))).padStart(3, '0')} (${Math.abs(tr2).toFixed(1)}°/s) — no repeat, no "immediately"`);
+    }
+    // BAW439M: a go-around reported to Director before the pilot reached Tower stays with Director (no detour via Tower)
+    if (ctl.unit === 'APP' && s.handoff_to === 'TWR' && (s.go_around_acknowledged || (ctl.ga && !ctl.ga.done))) errs.push('the go-around is yours: keep the aircraft on this frequency — go-around turn and climb, then vectors for another approach; no transfer to Tower');
     const lowT = (d.text || '').toLowerCase();
     if (d.action === 'transmit' && t && t.onGround && ctl.unit === 'GND') {
       const own = [].concat(rwyState.dep || [], rwyState.arr || [], [settings.depRwy, settings.arrRwy]).filter((r) => rwyActive(r));
@@ -3466,11 +3527,18 @@
       if (ctl.bustSince && now - ctl.bustSince > 8000 &&
           fireOnce('bust:' + ctl.clearedAlt, `LEVEL DEVIATION: cleared ${shortAlt(ctl.clearedAlt)}, aircraft at ${Math.round(t.altFt)} ft and ${over > 0 ? 'still climbing' : 'descending'}.`)) return;
     }
+    // Mode S selected level differs from the cleared level, 25 s after the clearance: "check selected level" (UK/NL practice)
+    if (!t.onGround && ctl.clearedAlt && now - (ctl.altAt || 0) > 25000 && now - (ctl.lastPilotAt || 0) > 4000) {
+      const off = selAltOff(t);
+      if (off !== null) { if (!ctl.selAltSince) ctl.selAltSince = now; } else ctl.selAltSince = 0;
+      if (ctl.selAltSince && now - ctl.selAltSince > 10000 &&
+          fireOnce('selalt:' + ctl.clearedAlt + ':' + Math.round(off / 100), `SELECTED LEVEL (Mode S): the aircraft has ${fmtAlt(off)} selected, but is cleared ${shortAlt(ctl.clearedAlt)}. Say "check selected level, cleared ${sayAlt(ctl.clearedAlt)}" — nothing else.`)) return;
+    }
     if (!t.onGround && ctl.vecHdg !== null && !ctl.approachCleared && now - ctl.vecAt > 45000) {
       const diff = ((ctl.vecHdg - (t.hdg ?? 0) + 540) % 360) - 180; // + = assigned is to the right
       const tr = turnRate();
-      const turningToward = Math.abs(diff) > 5 && Math.sign(tr) === Math.sign(diff) && Math.abs(tr) > 0.8;
-      if (Math.abs(diff) > 25 && !turningToward) { if (!ctl.devSince) ctl.devSince = now; } else ctl.devSince = 0;
+      const turningToward = Math.abs(diff) > 5 && Math.sign(tr) === Math.sign(diff) && Math.abs(tr) > 0.3;   // CAL81: a slow (low-bank) turn is still a turn
+      if (Math.abs(diff) > 25 && !turningToward && !selHdgOk(t)) { if (!ctl.devSince) ctl.devSince = now; } else ctl.devSince = 0;
       if (ctl.devSince && now - ctl.devSince > 20000 &&
           fireOnce('hdg:' + Math.round(ctl.vecHdg), `HEADING DEVIATION: assigned ${String(Math.round(norm360(ctl.vecHdg - MAG_VAR))).padStart(3, '0')}, aircraft flying ${String(Math.round(norm360((t.hdg ?? 0) - MAG_VAR))).padStart(3, '0')} for 20+ s and not turning towards it.`)) return;
     }
@@ -5310,6 +5378,7 @@ First think: fill "assessment" with your reading of the situation (what is happe
       </div>
       <button class="fqtab" data-act="freqs" title="Frequency list">FREQ</button>
       <div class="fq" data-o="fq"></div>`;
+    panel.style.display = 'none';                 // hidden when GeoFS loads (user, v1.7.21): B shows / hides it
     document.body.appendChild(panel);
 
     const q = (s) => panel.querySelector(s);
