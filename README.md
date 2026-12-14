@@ -6,6 +6,10 @@ This is what you hope it is, a next level AI ATC addon for GeoFS. I have worked 
 
 Heathrow now has full coverage, just like Schiphol and Charles de Gaulle: all three Ground areas, the London Control sectors, the four holding stacks (BNN, LAM, OCK, BIG) with Heathrow Director vectors, A380 taxi routes and the runway alternation.
 
+### New: EDDF (Frankfurt) in beta
+
+Frankfurt is now in the script as a **beta**. Ground (Apron by stand area), Delivery, Tower per runway, SIDs, STARs, Langen Radar and the D-ATIS work, but the radar vectors are still provisional: they follow the published STAR downwinds and are not yet tuned to real traffic. Expect rough edges, and please report them with the copy log (see Troubleshooting). EDDF shows as "EDDF (beta)" in the airport list.
+
 # What are the requirements for using this addon?
 
 - Tampermonkey or another script manager installed
@@ -32,10 +36,17 @@ If you're having any trouble or ATC is not behaving like it should, press copy l
 
 # Current support
 
-VectorAI currently supports EHAM (AMS), LFPG (CDG) and EGLL (LHR) with full coverage. I am working on EDDF (FRA) for the next major update. Current version is V1 (script version 1.7.21).
+| Airport | Status |
+| --- | --- |
+| EHAM (Amsterdam Schiphol) | Full coverage |
+| LFPG (Paris Charles de Gaulle) | Full coverage |
+| EGLL (London Heathrow) | Full coverage |
+| EDDF (Frankfurt) | **Beta**: everything works, but the radar vectors are provisional and still being tuned |
+
+Current version is V1 (script version 1.7.24).
 
 
-Check out the pilot guide for instructions on all three airports: [VectorAI Pilot Guide for EHAM, LFPG & EGLL.pdf](VectorAI%20Pilot%20Guide%20for%20EHAM%2C%20LFPG%20%26%20EGLL.pdf)
+Check out the pilot guide for instructions on EHAM, LFPG and EGLL (EDDF is not in the guide yet while it is in beta): [VectorAI Pilot Guide for EHAM, LFPG & EGLL.pdf](VectorAI%20Pilot%20Guide%20for%20EHAM%2C%20LFPG%20%26%20EGLL.pdf)
 
 The PDF is also in the files list of this repository.
 
@@ -47,7 +58,6 @@ The PDF is also in the files list of this repository.
 The UI looks like this. It is hidden when GeoFS loads: press B to show or hide it. Everything still works when the UI is not visible.
 The push to talk button is currently set to a random key on the keyboard, and a joystick button, you can easily delete these and bind your own.
 The Freq tab shows all frequencies for the selected airport, but ATC will always tell you the frequency when asking you to switch.
-In the UI you will also see all your own RAW data, like your heading, ground speed, airspeed, altitude etc. The controller has acces to these, plus your selected values in the AP panel. This means they will know when you for example start an unauthorized turn.
 
 
 # Disclaimer
